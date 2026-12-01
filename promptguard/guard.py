@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from promptguard._errors import error_dict, error_fields
 from promptguard._resolve import resolve_credentials
 from promptguard._version import __version__
 
@@ -161,10 +162,46 @@ class GuardApiError(Exception):
 
     Only surfaced when ``fail_open=False``.  When ``fail_open=True``
     (the default), callers catch this and return an allow decision.
+
+    ``code`` is what to branch on. It and every field after it are ``None``
+    when the API was unreachable or did not send them.
     """
 
-    def __init__(self, message: str, status_code: int | None = None):
+    def __init__(
+        self,
+        message: str,
+        status_code: int | None = None,
+        *,
+        code: str | None = None,
+        type: str | None = None,
+        doc_url: str | None = None,
+        details: list[Any] | None = None,
+        param: str | None = None,
+        request_id: str | None = None,
+        retry_after: float | None = None,
+        resets_at: str | None = None,
+        reactivate_url: str | None = None,
+        on_demand_url: str | None = None,
+        body: Any = None,
+    ):
         self.status_code = status_code
+        self.code = code
+        self.type = type
+        # The error catalogue's entry for ``code``: cause and fix.
+        self.doc_url = doc_url
+        # Every field that failed validation, as the API lists them, and the
+        # path of the first (``messages.0.role``).
+        self.details = details
+        self.param = param
+        # Quote this to support.
+        self.request_id = request_id
+        # Seconds, as the API sent them: a spent quota's can be weeks.
+        self.retry_after = retry_after
+        self.resets_at = resets_at
+        self.reactivate_url = reactivate_url
+        self.on_demand_url = on_demand_url
+        # The whole response body: JSON, or text when it was not JSON.
+        self.body = body
         super().__init__(message)
 
 
@@ -353,9 +390,14 @@ class GuardClient:
         ``JSONDecodeError`` / ``AttributeError`` escaping the wrapper.
         """
         if resp.status_code >= 400:
+            fields = error_fields(resp)
+            err = error_dict(fields["body"])
             raise GuardApiError(
                 f"Guard API returned {resp.status_code}: {resp.text[:200]}",
                 status_code=resp.status_code,
+                code=err.get("code"),
+                type=err.get("type"),
+                **fields,
             )
         try:
             data = resp.json()
@@ -363,18 +405,22 @@ class GuardClient:
             raise GuardApiError(
                 f"Guard API returned a non-JSON body: {exc}",
                 status_code=resp.status_code,
+                **error_fields(resp),
             ) from exc
         if not isinstance(data, dict):
             raise GuardApiError(
                 f"Guard API returned an unexpected body type: {type(data).__name__}",
                 status_code=resp.status_code,
+                **error_fields(resp),
             )
         # GuardDecision itself rejects unknown decisions (contract v1.4.0);
         # attach the HTTP status for callers that inspect it.
         try:
             return GuardDecision(data)
         except GuardApiError as exc:
-            raise GuardApiError(str(exc), status_code=resp.status_code) from exc
+            raise GuardApiError(
+                str(exc), status_code=resp.status_code, **error_fields(resp)
+            ) from exc
 
     def scan(
         self,

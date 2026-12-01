@@ -12,13 +12,12 @@ import math
 import os
 import time
 from collections.abc import AsyncIterator, Iterator
-from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
 from typing import Any, cast
 from urllib.parse import quote, urlsplit, urlunsplit
 
 import httpx
 
+from promptguard._errors import error_dict, error_fields, response_body, retry_after
 from promptguard._version import __version__
 from promptguard.config import Config
 from promptguard.generated.api_types import ScanResponse
@@ -56,6 +55,15 @@ class PromptGuardError(Exception):
         requests_used: int | None = None,
         requests_limit: int | None = None,
         dashboard_url: str | None = None,
+        doc_url: str | None = None,
+        details: list[Any] | None = None,
+        param: str | None = None,
+        request_id: str | None = None,
+        retry_after: float | None = None,
+        resets_at: str | None = None,
+        reactivate_url: str | None = None,
+        on_demand_url: str | None = None,
+        body: Any = None,
     ):
         self.message = message
         self.code = code
@@ -68,6 +76,21 @@ class PromptGuardError(Exception):
         # The dashboard page of the event the proxy recorded for this request
         # (a block names the event that blocked it), or None when it named none.
         self.dashboard_url = dashboard_url
+        # The error catalogue's entry for ``code``: cause and fix.
+        self.doc_url = doc_url
+        # Every field that failed validation, as the API lists them, and the
+        # path of the first (``messages.0.role``).
+        self.details = details
+        self.param = param
+        # Quote this to support.
+        self.request_id = request_id
+        # Seconds, as the API sent them: a spent quota's can be weeks.
+        self.retry_after = retry_after
+        self.resets_at = resets_at
+        self.reactivate_url = reactivate_url
+        self.on_demand_url = on_demand_url
+        # The whole response body: JSON, or text when it was not JSON.
+        self.body = body
         super().__init__(f"{code}: {message}")
 
 
@@ -91,22 +114,9 @@ def _sdk_headers(api_key: str) -> dict[str, str]:
     }
 
 
-def _error_dict(response: httpx.Response) -> dict[str, Any]:
-    """Return the ``error`` object from a response body, tolerating non-dict
-    bodies (string/array/null) that would otherwise raise ``AttributeError``
-    and mask the real HTTP error."""
-    try:
-        data = response.json() if response.content else {}
-    except (json.JSONDecodeError, ValueError):
-        return {}
-    if not isinstance(data, dict):
-        return {}
-    err = data.get("error", {})
-    return err if isinstance(err, dict) else {}
-
-
 def _parse_error(response: httpx.Response) -> PromptGuardError:
-    err = _error_dict(response)
+    fields = error_fields(response)
+    err = error_dict(fields["body"])
     return PromptGuardError(
         message=err.get("message", "Request failed"),
         code=err.get("code", "UNKNOWN"),
@@ -120,12 +130,13 @@ def _parse_error(response: httpx.Response) -> PromptGuardError:
         # every proxy response that recorded an event.
         dashboard_url=event_page_url(err.get("dashboard_url"))
         or event_page_url(response.headers.get("x-promptguard-dashboard-url")),
+        **fields,
     )
 
 
 def _is_non_retryable_error(response: httpx.Response) -> bool:
     """True when the response carries an error code we must not retry."""
-    err = _error_dict(response)
+    err = error_dict(response_body(response))
     return err.get("code") in _NON_RETRYABLE_ERROR_CODES or (
         err.get("type") in _NON_RETRYABLE_ERROR_CODES
     )
@@ -151,24 +162,9 @@ def _bounded_delay(seconds: float) -> float | None:
 
 
 def _retry_after_seconds(response: httpx.Response) -> float | None:
-    """Parse a ``Retry-After`` header (delta-seconds or HTTP-date) if present."""
-    value = response.headers.get("Retry-After")
-    if not value:
-        return None
-    value = value.strip()
-    try:
-        return _bounded_delay(float(value))
-    except ValueError:
-        pass
-    try:
-        when = parsedate_to_datetime(value)
-    except (TypeError, ValueError):
-        return None
-    if when is None:
-        return None
-    if when.tzinfo is None:
-        when = when.replace(tzinfo=timezone.utc)
-    return _bounded_delay((when - datetime.now(timezone.utc)).total_seconds())
+    """How long to sleep on this response's ``Retry-After``, if it has one."""
+    seconds = retry_after(response)
+    return None if seconds is None else _bounded_delay(seconds)
 
 
 _DEFAULT_PROXY_BASE_URL = "https://api.promptguard.co/api/v1/proxy"
@@ -466,6 +462,7 @@ class PromptGuard:
                     message=f"API returned a {response.status_code} with a non-JSON body",
                     code="INVALID_RESPONSE",
                     status_code=response.status_code,
+                    **error_fields(response),
                 ) from exc
             return data
 
@@ -708,6 +705,7 @@ class PromptGuardAsync:
                     message=f"API returned a {response.status_code} with a non-JSON body",
                     code="INVALID_RESPONSE",
                     status_code=response.status_code,
+                    **error_fields(response),
                 ) from exc
             return data
 
