@@ -41,7 +41,13 @@ from promptguard.client import (
     SecurityScanResult,
 )
 from promptguard.config import Config
-from promptguard.guard import GuardApiError, GuardClient, GuardDecision, PromptGuardBlockedError
+from promptguard.guard import (
+    GuardApiError,
+    GuardClient,
+    GuardDecision,
+    PromptGuardBlockedError,
+    ScanManyResult,
+)
 
 __all__ = [
     "Config",
@@ -52,6 +58,7 @@ __all__ = [
     "PromptGuardAsync",
     "PromptGuardBlockedError",
     "PromptGuardError",
+    "ScanManyResult",
     "SecurityScanResult",
     "__version__",
     "init",

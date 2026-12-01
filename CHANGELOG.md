@@ -13,12 +13,52 @@ survives three releases is a changelog nobody is maintaining.
 
 ## [Unreleased]
 
+**An agent can operate an account with the SDK.** Management methods, a
+`request()` for every other endpoint, and errors that say what to do next. Same
+names as the Node SDK, in its case.
+
 ### Added
 
+- **Management on `PromptGuard` and `PromptGuardAsync`:** `projects`
+  (`list`, `get`, `create`, `delete`), `guardrails` (`get`, `update`),
+  `usage.stats`, `overlays` (`preview`, `apply`), `mcp.scan_manifest`, and
+  `events`, `alerts` and `audit_events` (`list`, and `iter`, which follows the
+  cursor). Each docstring names the scope the key needs.
 - **`pg.api_keys`**: list, create and delete API keys in the organization your
   key acts in, on both clients, with a key that holds `keys:read` or
-  `keys:write`. `create` names its scopes, and is never retried: a create whose
-  answer was lost may have made a key nobody holds.
+  `keys:write`. `create` names its scopes, and is not retried after a
+  failure that may have made a key.
+- **`client.request(method, path, *, json, params, idempotency_key)`** reaches
+  any `/api/v1` endpoint. It refuses a path that names a host or climbs out of
+  `/api/v1`, returns `None` on a 204, and repeats a POST or PATCH that may have
+  run only when given an idempotency key, which the SDK never makes up.
+- **`PromptGuardError` and `GuardApiError` carry** `doc_url`, `details`,
+  `param`, `request_id`, `retry_after`, `resets_at`, `reactivate_url`,
+  `on_demand_url` and `body`; `GuardApiError` also `code` and `type`.
+- **`GuardDecision` carries** `reason`, `flagged`, `unscanned`, `unavailable`,
+  `skipped`, `basis`, `detectors_agreeing`, `billed_tokens`, `entitlement` and
+  `raw`. An `allow` with a non-empty `unscanned` is not clean.
+- **`GuardClient.scan_many` and `scan_many_async`** scan an iterable several
+  items at a time (`concurrency`, 1 to 16) and return a `ScanManyResult` per
+  item, in input order: a `decision` or an `error`, never an assumed allow. A
+  rate limit is waited out; a spent quota or a refused key stops the run before
+  it sends the rest.
+- **Approvals.** A risky write by an agent's key is refused
+  `approval_required`: `PromptGuardError` carries `approval_id`, `approval_url`
+  and `expires_at`; `approvals.get`, `.cancel` and `.wait` follow it; and
+  `request()` and every write that changes configuration take `approval_id` to
+  run the identical call once a person approved it.
+- **`python -m promptguard verify [--json]`**, exit 0 or 1.
+
+### Changed
+
+- **Three more refusals are raised at once instead of after up to three
+  minutes of retries:** `api_key_request_cap_exceeded`,
+  `subscription_inactive` and `bot_detected`. `upstream_spend_cap_reached`
+  (402 today, never retried) joins them whatever its status.
+- **A redirect is always an error (`INVALID_RESPONSE`).** One with a JSON body
+  was returned as if it were the result. Redirects were never followed and
+  still are not. A 204 from an older method is now `None` instead of an error.
 
 ## [2.7.0] - 2026-11-13
 

@@ -11,14 +11,21 @@ import json
 import math
 import os
 import time
-from collections.abc import AsyncIterator, Iterator, Sequence
-from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
+from collections.abc import AsyncIterator, Iterator, Mapping
 from typing import Any, cast
-from urllib.parse import quote, urlsplit, urlunsplit
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 import httpx
 
+from promptguard import _resources
+from promptguard._errors import (
+    NON_RETRYABLE_ERROR_CODES,
+    error_dict,
+    error_fields,
+    response_body,
+    retry_after,
+    text,
+)
 from promptguard._version import __version__
 from promptguard.config import Config
 from promptguard.generated.api_types import ScanResponse
@@ -26,10 +33,6 @@ from promptguard.guard import event_page_url
 
 _SDK_LANG = "python"
 _RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
-# Codes signalling a hard quota exhaustion that won't recover within the retry
-# window: retrying just burns latency, so surface the error immediately.
-# Keep in sync with the generated QuotaErrorDetail codes (api_types.py).
-_NON_RETRYABLE_ERROR_CODES = {"monthly_quota_exceeded", "spending_limit_exceeded"}
 
 
 class PromptGuardError(Exception):
@@ -47,6 +50,18 @@ class PromptGuardError(Exception):
         requests_used: int | None = None,
         requests_limit: int | None = None,
         dashboard_url: str | None = None,
+        doc_url: str | None = None,
+        details: list[Any] | None = None,
+        param: str | None = None,
+        request_id: str | None = None,
+        retry_after: float | None = None,
+        resets_at: str | None = None,
+        reactivate_url: str | None = None,
+        on_demand_url: str | None = None,
+        body: Any = None,
+        approval_id: str | None = None,
+        approval_url: str | None = None,
+        expires_at: str | None = None,
     ):
         self.message = message
         self.code = code
@@ -59,6 +74,26 @@ class PromptGuardError(Exception):
         # The dashboard page of the event the proxy recorded for this request
         # (a block names the event that blocked it), or None when it named none.
         self.dashboard_url = dashboard_url
+        # The error catalogue's entry for ``code``: cause and fix.
+        self.doc_url = doc_url
+        # Every field that failed validation, as the API lists them, and the
+        # path of the first (``messages.0.role``).
+        self.details = details
+        self.param = param
+        # Quote this to support.
+        self.request_id = request_id
+        # Seconds, as the API sent them: a spent quota's can be weeks.
+        self.retry_after = retry_after
+        self.resets_at = resets_at
+        self.reactivate_url = reactivate_url
+        self.on_demand_url = on_demand_url
+        # The whole response body: JSON, or text when it was not JSON.
+        self.body = body
+        # On ``approval_required``: the approval to wait for, the page a person
+        # decides it on, and when it lapses.
+        self.approval_id = approval_id
+        self.approval_url = approval_url
+        self.expires_at = expires_at
         super().__init__(f"{code}: {message}")
 
 
@@ -82,22 +117,9 @@ def _sdk_headers(api_key: str) -> dict[str, str]:
     }
 
 
-def _error_dict(response: httpx.Response) -> dict[str, Any]:
-    """Return the ``error`` object from a response body, tolerating non-dict
-    bodies (string/array/null) that would otherwise raise ``AttributeError``
-    and mask the real HTTP error."""
-    try:
-        data = response.json() if response.content else {}
-    except (json.JSONDecodeError, ValueError):
-        return {}
-    if not isinstance(data, dict):
-        return {}
-    err = data.get("error", {})
-    return err if isinstance(err, dict) else {}
-
-
 def _parse_error(response: httpx.Response) -> PromptGuardError:
-    err = _error_dict(response)
+    fields = error_fields(response)
+    err = error_dict(fields["body"])
     return PromptGuardError(
         message=err.get("message", "Request failed"),
         code=err.get("code", "UNKNOWN"),
@@ -111,14 +133,18 @@ def _parse_error(response: httpx.Response) -> PromptGuardError:
         # every proxy response that recorded an event.
         dashboard_url=event_page_url(err.get("dashboard_url"))
         or event_page_url(response.headers.get("x-promptguard-dashboard-url")),
+        approval_id=text(err.get("approval_id")),
+        approval_url=event_page_url(err.get("approval_url")),
+        expires_at=text(err.get("expires_at")),
+        **fields,
     )
 
 
 def _is_non_retryable_error(response: httpx.Response) -> bool:
     """True when the response carries an error code we must not retry."""
-    err = _error_dict(response)
-    return err.get("code") in _NON_RETRYABLE_ERROR_CODES or (
-        err.get("type") in _NON_RETRYABLE_ERROR_CODES
+    err = error_dict(response_body(response))
+    return err.get("code") in NON_RETRYABLE_ERROR_CODES or (
+        err.get("type") in NON_RETRYABLE_ERROR_CODES
     )
 
 
@@ -142,24 +168,9 @@ def _bounded_delay(seconds: float) -> float | None:
 
 
 def _retry_after_seconds(response: httpx.Response) -> float | None:
-    """Parse a ``Retry-After`` header (delta-seconds or HTTP-date) if present."""
-    value = response.headers.get("Retry-After")
-    if not value:
-        return None
-    value = value.strip()
-    try:
-        return _bounded_delay(float(value))
-    except ValueError:
-        pass
-    try:
-        when = parsedate_to_datetime(value)
-    except (TypeError, ValueError):
-        return None
-    if when is None:
-        return None
-    if when.tzinfo is None:
-        when = when.replace(tzinfo=timezone.utc)
-    return _bounded_delay((when - datetime.now(timezone.utc)).total_seconds())
+    """How long to sleep on this response's ``Retry-After``, if it has one."""
+    seconds = retry_after(response)
+    return None if seconds is None else _bounded_delay(seconds)
 
 
 _DEFAULT_PROXY_BASE_URL = "https://api.promptguard.co/api/v1/proxy"
@@ -184,6 +195,120 @@ def _ensure_proxy_suffix(base_url: str) -> str:
     if last_segment != "proxy":
         path = f"{path}/proxy"
     return urlunsplit((parts.scheme, parts.netloc, path, parts.query, parts.fragment))
+
+
+def _api_root(proxy_base_url: str) -> str:
+    """The un-suffixed API root (``.../api/v1``) beside a proxy base URL."""
+    parts = urlsplit(_ensure_proxy_suffix(proxy_base_url))
+    return urlunsplit((parts.scheme, parts.netloc, parts.path.removesuffix("/proxy"), "", ""))
+
+
+def _management_url(proxy_base_url: str, path: str) -> str:
+    """Join ``path`` to the API root, refusing anything that could leave it.
+
+    The API key goes wherever this URL points, so a path (which may hold an id
+    from a model's output) must not name a host or climb out of the root.
+    """
+    if not path.isascii() or not path.isprintable() or any(c in path for c in " ?#\\"):
+        raise ValueError(
+            f"path must be a plain URL path, percent-encoded, with the query in params=: {path!r}"
+        )
+    relative = path.removeprefix("/").removeprefix("api/v1/")
+    # A server or proxy on the way may decode the path before it resolves dot
+    # segments, more than once, so look at it the same way.
+    decoded = relative
+    while (once_more := unquote(decoded)) != decoded:
+        decoded = once_more
+    # An empty segment is how an absolute URL ("https://host") or a
+    # scheme-relative one ("//host") shows up here.
+    segments = decoded.replace("\\", "/").split("/")
+    if any(part in ("", ".", "..") for part in segments):
+        raise ValueError(
+            f"path must be relative to the API root, such as '/projects', without '..', "
+            f"empty segments or a host: {path!r}"
+        )
+    return f"{_api_root(proxy_base_url)}/{relative}"
+
+
+# Methods HTTP defines as safe to repeat. A POST that timed out may have run.
+_REPEATABLE_METHODS = {"GET", "HEAD", "OPTIONS", "PUT", "DELETE"}
+
+
+def _management_call(
+    config: Config,
+    method: str,
+    path: str,
+    json: Any,
+    params: Mapping[str, Any] | None,
+    idempotency_key: str | None,
+    approval_id: str | None,
+) -> dict[str, Any]:
+    """The ``_exchange`` arguments for a public ``request()`` call."""
+    method = method.upper()
+    headers = _sdk_headers(config.api_key)
+    if idempotency_key is not None:
+        headers["Idempotency-Key"] = idempotency_key
+    if approval_id is not None:
+        headers["PromptGuard-Approval"] = approval_id
+    call: dict[str, Any] = {
+        "method": method,
+        "url": _management_url(config.base_url, path),
+        "headers": headers,
+        # An approval is good for one run: a repeat of a write that ran would
+        # be refused as approval_invalid and hide that it succeeded.
+        "repeatable": idempotency_key is not None
+        or (approval_id is None and method in _REPEATABLE_METHODS),
+    }
+    if json is not None:
+        call["json"] = json
+    if params is not None:
+        call["params"] = {name: value for name, value in params.items() if value is not None}
+    return call
+
+
+def _should_retry(response: httpx.Response, repeatable: bool) -> bool:
+    """Whether another attempt may succeed and cannot do the work twice.
+
+    A 429 was refused before any work, so even a POST may be sent again.
+    """
+    return (
+        response.status_code in _RETRYABLE_STATUS_CODES
+        and (repeatable or response.status_code == 429)
+        and not _is_non_retryable_error(response)
+    )
+
+
+def _retry_delay(response: httpx.Response, config: Config, attempt: int) -> float:
+    delay = _retry_after_seconds(response)
+    return config.retry_delay * (2**attempt) if delay is None else delay
+
+
+def _decode(response: httpx.Response) -> Any:
+    """The JSON of a success, ``None`` for a 204, or the error as an exception."""
+    if response.status_code >= 400:
+        raise _parse_error(response)
+    if response.status_code == 204:
+        return None
+    if response.status_code >= 300:
+        # Never followed: the API key would go to wherever it points.
+        raise PromptGuardError(
+            message=(
+                f"API answered {response.status_code}, a redirect, which the SDK does not "
+                "follow. Check base_url."
+            ),
+            code="INVALID_RESPONSE",
+            status_code=response.status_code,
+            **error_fields(response),
+        )
+    try:
+        return response.json()
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise PromptGuardError(
+            message=f"API returned a {response.status_code} with a non-JSON body",
+            code="INVALID_RESPONSE",
+            status_code=response.status_code,
+            **error_fields(response),
+        ) from exc
 
 
 def _init_config(
@@ -379,70 +504,6 @@ class RedTeam:
         )
 
 
-def _new_key_body(
-    name: str,
-    permissions: Sequence[str],
-    project_id: str | None,
-    expires_at: datetime | str | None,
-    monthly_request_cap: int | None,
-) -> dict[str, Any]:
-    # The API reads no permissions as full access, until 2027-02-06. A key made
-    # from code names what it may reach.
-    if not permissions:
-        raise ValueError(
-            "permissions must name at least one scope, such as ['scan:write', 'proxy:write']"
-        )
-    body: dict[str, Any] = {"name": name, "permissions": [*permissions]}
-    if project_id is not None:
-        body["project_id"] = project_id
-    if expires_at is not None:
-        body["expires_at"] = (
-            expires_at.isoformat() if isinstance(expires_at, datetime) else expires_at
-        )
-    if monthly_request_cap is not None:
-        body["monthly_request_cap"] = monthly_request_cap
-    return body
-
-
-class ApiKeys:
-    """Manage API keys, in the organization the client's own key acts in.
-
-    Needs a key with ``keys:read`` to list and ``keys:write`` to create and
-    delete. A key creates only keys within its own scopes, expiry and caps.
-
-    For a first key, or one you approve by hand, use ``promptguard key create``
-    in the CLI: an SDK has no browser to ask you in.
-    """
-
-    def __init__(self, client: "PromptGuard"):
-        self._client = client
-
-    def list(self) -> "list[dict[str, Any]]":
-        """The keys you created in this organization. Never their secrets."""
-        return cast("list[dict[str, Any]]", self._client._request("GET", "/api-keys"))
-
-    def create(
-        self,
-        name: str,
-        *,
-        permissions: Sequence[str],
-        project_id: str | None = None,
-        expires_at: datetime | str | None = None,
-        monthly_request_cap: int | None = None,
-    ) -> dict[str, Any]:
-        """Create a key. Its secret is ``["key"]``, returned this once.
-
-        Never retried: a create whose answer was lost may have made a key, and
-        a second one would leave the first with nobody holding it.
-        """
-        body = _new_key_body(name, permissions, project_id, expires_at, monthly_request_cap)
-        return self._client._request("POST", "/api-keys", retry=False, json=body)
-
-    def delete(self, key_id: str) -> None:
-        """Delete a key. It stops working at once."""
-        self._client._request("DELETE", f"/api-keys/{quote(key_id, safe='')}")
-
-
 # ── Sync Client ────────────────────────────────────────────────────────────
 
 
@@ -484,57 +545,86 @@ class PromptGuard:
         self.security = Security(self)
         self.agent = Agent(self)
         self.redteam = RedTeam(self)
-        self.api_keys = ApiKeys(self)
+        # Management, at the API root beside the proxy.
+        self.projects = _resources.Projects(self)
+        self.api_keys = _resources.ApiKeys(self)
+        self.guardrails = _resources.Guardrails(self)
+        self.usage = _resources.Usage(self)
+        self.events = _resources.Events(self)
+        self.alerts = _resources.Alerts(self)
+        self.audit_events = _resources.AuditEvents(self)
+        self.overlays = _resources.Overlays(self)
+        self.mcp = _resources.Mcp(self)
+        self.approvals = _resources.Approvals(self)
 
-    def _request(
-        self, method: str, path: str, *, retry: bool = True, **kwargs: Any
-    ) -> dict[str, Any]:
-        url = f"{self.config.base_url}{path}"
-        headers = _sdk_headers(self.config.api_key)
-        last_exc: Exception | None = None
+    def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json: Any = None,
+        params: Mapping[str, Any] | None = None,
+        idempotency_key: str | None = None,
+        approval_id: str | None = None,
+    ) -> Any:
+        """Call any ``/api/v1`` endpoint and return its JSON, or ``None`` on a 204.
 
-        max_retries = self.config.max_retries if retry else 0
+        ``path`` is relative to the API root (``"/projects"``); the full path
+        the API reference prints (``"/api/v1/projects"``) works too. An
+        absolute URL, a ``..`` or a query string in it is refused with
+        ``ValueError``: pass the query as ``params``. Percent-encode an id you
+        did not make (``urllib.parse.quote(id, safe="")``).
 
-        for attempt in range(max_retries + 1):
+        A failed POST or PATCH is sent again only after a 429, because it may
+        have run; pass ``idempotency_key`` and it is retried like any other
+        method. The SDK never makes one up. ``approval_id`` sends the approval a
+        person gave (``PromptGuard-Approval``) with the identical request that
+        was refused ``approval_required``. Streaming endpoints are not
+        supported.
+
+        Raises :class:`PromptGuardError` for any error the API returns.
+        """
+        call = _management_call(
+            self.config, method, path, json, params, idempotency_key, approval_id
+        )
+        return _decode(self._exchange(**call))
+
+    def _get(self, path: str) -> tuple[Any, httpx.Response]:
+        """A management GET's JSON and response, for a caller that needs headers."""
+        call = _management_call(self.config, "GET", path, None, None, None, None)
+        response = self._exchange(**call)
+        return _decode(response), response
+
+    def _request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+        response = self._exchange(
+            method,
+            f"{self.config.base_url}{path}",
+            headers=_sdk_headers(self.config.api_key),
+            repeatable=True,
+            **kwargs,
+        )
+        data: dict[str, Any] = _decode(response)
+        return data
+
+    def _exchange(
+        self, method: str, url: str, *, headers: dict[str, str], repeatable: bool, **kwargs: Any
+    ) -> httpx.Response:
+        """Send, retrying what may be sent again, and return the last response."""
+        attempt = 0
+        while True:
+            last = attempt >= self.config.max_retries
             try:
                 response = self._http.request(method, url, headers=headers, **kwargs)
-            except httpx.TransportError as exc:
-                last_exc = exc
-                if attempt < max_retries:
-                    time.sleep(self.config.retry_delay * (2**attempt))
-                    continue
-                raise
-
-            if (
-                response.status_code in _RETRYABLE_STATUS_CODES
-                and attempt < max_retries
-                and not _is_non_retryable_error(response)
-            ):
-                delay = _retry_after_seconds(response)
-                if delay is None:
-                    delay = self.config.retry_delay * (2**attempt)
-                time.sleep(delay)
-                continue
-
-            if response.status_code >= 400:
-                raise _parse_error(response)
-
-            if response.status_code == 204:
-                return {}
-
-            try:
-                data: dict[str, Any] = response.json()
-            except (json.JSONDecodeError, ValueError) as exc:
-                raise PromptGuardError(
-                    message=f"API returned a {response.status_code} with a non-JSON body",
-                    code="INVALID_RESPONSE",
-                    status_code=response.status_code,
-                ) from exc
-            return data
-
-        if last_exc:
-            raise last_exc
-        raise PromptGuardError(message="Max retries exceeded", code="MAX_RETRIES", status_code=0)
+            except httpx.TransportError:
+                if last or not repeatable:
+                    raise
+                delay = self.config.retry_delay * (2**attempt)
+            else:
+                if last or not _should_retry(response, repeatable):
+                    return response
+                delay = _retry_delay(response, self.config, attempt)
+            time.sleep(delay)
+            attempt += 1
 
     def close(self) -> None:
         self._http.close()
@@ -694,31 +784,6 @@ class AsyncRedTeam:
         )
 
 
-class AsyncApiKeys:
-    """Async counterpart of :class:`ApiKeys`."""
-
-    def __init__(self, client: "PromptGuardAsync"):
-        self._client = client
-
-    async def list(self) -> "list[dict[str, Any]]":
-        return cast("list[dict[str, Any]]", await self._client._request("GET", "/api-keys"))
-
-    async def create(
-        self,
-        name: str,
-        *,
-        permissions: Sequence[str],
-        project_id: str | None = None,
-        expires_at: datetime | str | None = None,
-        monthly_request_cap: int | None = None,
-    ) -> dict[str, Any]:
-        body = _new_key_body(name, permissions, project_id, expires_at, monthly_request_cap)
-        return await self._client._request("POST", "/api-keys", retry=False, json=body)
-
-    async def delete(self, key_id: str) -> None:
-        await self._client._request("DELETE", f"/api-keys/{quote(key_id, safe='')}")
-
-
 # ── Async Client ───────────────────────────────────────────────────────────
 
 
@@ -759,57 +824,86 @@ class PromptGuardAsync:
         self.security = AsyncSecurity(self)
         self.agent = AsyncAgent(self)
         self.redteam = AsyncRedTeam(self)
-        self.api_keys = AsyncApiKeys(self)
+        # Management, at the API root beside the proxy.
+        self.projects = _resources.AsyncProjects(self)
+        self.api_keys = _resources.AsyncApiKeys(self)
+        self.guardrails = _resources.AsyncGuardrails(self)
+        self.usage = _resources.AsyncUsage(self)
+        self.events = _resources.AsyncEvents(self)
+        self.alerts = _resources.AsyncAlerts(self)
+        self.audit_events = _resources.AsyncAuditEvents(self)
+        self.overlays = _resources.AsyncOverlays(self)
+        self.mcp = _resources.AsyncMcp(self)
+        self.approvals = _resources.AsyncApprovals(self)
 
-    async def _request(
-        self, method: str, path: str, *, retry: bool = True, **kwargs: Any
-    ) -> dict[str, Any]:
-        url = f"{self.config.base_url}{path}"
-        headers = _sdk_headers(self.config.api_key)
-        last_exc: Exception | None = None
+    async def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json: Any = None,
+        params: Mapping[str, Any] | None = None,
+        idempotency_key: str | None = None,
+        approval_id: str | None = None,
+    ) -> Any:
+        """Call any ``/api/v1`` endpoint and return its JSON, or ``None`` on a 204.
 
-        max_retries = self.config.max_retries if retry else 0
+        ``path`` is relative to the API root (``"/projects"``); the full path
+        the API reference prints (``"/api/v1/projects"``) works too. An
+        absolute URL, a ``..`` or a query string in it is refused with
+        ``ValueError``: pass the query as ``params``. Percent-encode an id you
+        did not make (``urllib.parse.quote(id, safe="")``).
 
-        for attempt in range(max_retries + 1):
+        A failed POST or PATCH is sent again only after a 429, because it may
+        have run; pass ``idempotency_key`` and it is retried like any other
+        method. The SDK never makes one up. ``approval_id`` sends the approval a
+        person gave (``PromptGuard-Approval``) with the identical request that
+        was refused ``approval_required``. Streaming endpoints are not
+        supported.
+
+        Raises :class:`PromptGuardError` for any error the API returns.
+        """
+        call = _management_call(
+            self.config, method, path, json, params, idempotency_key, approval_id
+        )
+        return _decode(await self._exchange(**call))
+
+    async def _get(self, path: str) -> tuple[Any, httpx.Response]:
+        """A management GET's JSON and response, for a caller that needs headers."""
+        call = _management_call(self.config, "GET", path, None, None, None, None)
+        response = await self._exchange(**call)
+        return _decode(response), response
+
+    async def _request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+        response = await self._exchange(
+            method,
+            f"{self.config.base_url}{path}",
+            headers=_sdk_headers(self.config.api_key),
+            repeatable=True,
+            **kwargs,
+        )
+        data: dict[str, Any] = _decode(response)
+        return data
+
+    async def _exchange(
+        self, method: str, url: str, *, headers: dict[str, str], repeatable: bool, **kwargs: Any
+    ) -> httpx.Response:
+        """Send, retrying what may be sent again, and return the last response."""
+        attempt = 0
+        while True:
+            last = attempt >= self.config.max_retries
             try:
                 response = await self._http.request(method, url, headers=headers, **kwargs)
-            except httpx.TransportError as exc:
-                last_exc = exc
-                if attempt < max_retries:
-                    await asyncio.sleep(self.config.retry_delay * (2**attempt))
-                    continue
-                raise
-
-            if (
-                response.status_code in _RETRYABLE_STATUS_CODES
-                and attempt < max_retries
-                and not _is_non_retryable_error(response)
-            ):
-                delay = _retry_after_seconds(response)
-                if delay is None:
-                    delay = self.config.retry_delay * (2**attempt)
-                await asyncio.sleep(delay)
-                continue
-
-            if response.status_code >= 400:
-                raise _parse_error(response)
-
-            if response.status_code == 204:
-                return {}
-
-            try:
-                data: dict[str, Any] = response.json()
-            except (json.JSONDecodeError, ValueError) as exc:
-                raise PromptGuardError(
-                    message=f"API returned a {response.status_code} with a non-JSON body",
-                    code="INVALID_RESPONSE",
-                    status_code=response.status_code,
-                ) from exc
-            return data
-
-        if last_exc:
-            raise last_exc
-        raise PromptGuardError(message="Max retries exceeded", code="MAX_RETRIES", status_code=0)
+            except httpx.TransportError:
+                if last or not repeatable:
+                    raise
+                delay = self.config.retry_delay * (2**attempt)
+            else:
+                if last or not _should_retry(response, repeatable):
+                    return response
+                delay = _retry_delay(response, self.config, attempt)
+            await asyncio.sleep(delay)
+            attempt += 1
 
     async def close(self) -> None:
         await self._http.aclose()
