@@ -11,13 +11,20 @@ import logging
 import threading
 import weakref
 from collections.abc import AsyncIterator
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 import httpx
 
 from promptguard._resolve import resolve_credentials
 from promptguard._version import __version__
+
+if TYPE_CHECKING:
+    from promptguard.generated.api_types import (
+        GuardEntitlement,
+        UnavailableCheck,
+        UnscannedAttachment,
+    )
 
 logger = logging.getLogger("promptguard")
 
@@ -51,17 +58,33 @@ def event_ref(decision: "GuardDecision") -> str:
 
 
 class GuardDecision:
-    """Result of a guard API call."""
+    """Result of a guard API call.
+
+    ``allowed`` is not "this content is clean" on its own: read ``flagged``
+    (found, reported, not enforced), ``unscanned`` (parts that were never read)
+    and ``unavailable`` (detectors that could not run) beside it. ``raw`` is the
+    response body as the API sent it, for a field this version does not name.
+    """
 
     __slots__ = (
+        "basis",
+        "billed_tokens",
         "confidence",
         "dashboard_url",
         "decision",
+        "detectors_agreeing",
+        "entitlement",
         "event_id",
+        "flagged",
         "latency_ms",
+        "raw",
+        "reason",
         "redacted_messages",
+        "skipped",
         "threat_type",
         "threats",
+        "unavailable",
+        "unscanned",
     )
 
     def __init__(self, data: dict[str, Any]):
@@ -82,6 +105,24 @@ class GuardDecision:
         self.redacted_messages: list[dict[str, str]] | None = data.get("redacted_messages")
         self.threats: list[dict[str, Any]] = data.get("threats", [])
         self.latency_ms: float = data.get("latency_ms", 0.0)
+        # Why the decision was made, in words.
+        self.reason: str | None = data.get("reason")
+        # A finding flagged: reported, not enforced.
+        self.flagged: bool = bool(data.get("flagged"))
+        # Parts of the request that were never read, and why.
+        self.unscanned: list[UnscannedAttachment] = data.get("unscanned") or []
+        # Detectors this deployment could not run, and why.
+        self.unavailable: list[UnavailableCheck] = data.get("unavailable") or []
+        # Matches found and deliberately left in the text: ``type``, ``reason``.
+        self.skipped: list[dict[str, Any]] = data.get("skipped") or []
+        # What a block rests on, ``secret``, ``organisation_rule`` or
+        # ``detectors``, and how many detectors agreed on it.
+        self.basis: str | None = data.get("basis")
+        self.detectors_agreeing: int | None = data.get("detectors_agreeing")
+        self.billed_tokens: int | None = data.get("billed_tokens")
+        # None means unknown, not unentitled.
+        self.entitlement: GuardEntitlement | None = data.get("entitlement")
+        self.raw: dict[str, Any] = data
 
     @property
     def blocked(self) -> bool:
