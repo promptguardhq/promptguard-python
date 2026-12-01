@@ -11,9 +11,9 @@ import json
 import math
 import os
 import time
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Iterator, Mapping
 from typing import Any, cast
-from urllib.parse import quote, urlsplit, urlunsplit
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 import httpx
 
@@ -189,6 +189,114 @@ def _ensure_proxy_suffix(base_url: str) -> str:
     if last_segment != "proxy":
         path = f"{path}/proxy"
     return urlunsplit((parts.scheme, parts.netloc, path, parts.query, parts.fragment))
+
+
+def _api_root(proxy_base_url: str) -> str:
+    """The un-suffixed API root (``.../api/v1``) beside a proxy base URL."""
+    parts = urlsplit(_ensure_proxy_suffix(proxy_base_url))
+    return urlunsplit((parts.scheme, parts.netloc, parts.path.removesuffix("/proxy"), "", ""))
+
+
+def _management_url(proxy_base_url: str, path: str) -> str:
+    """Join ``path`` to the API root, refusing anything that could leave it.
+
+    The API key goes wherever this URL points, so a path (which may hold an id
+    from a model's output) must not name a host or climb out of the root.
+    """
+    if not path.isascii() or not path.isprintable() or any(c in path for c in " ?#\\"):
+        raise ValueError(
+            f"path must be a plain URL path, percent-encoded, with the query in params=: {path!r}"
+        )
+    relative = path.removeprefix("/").removeprefix("api/v1/")
+    # A server or proxy on the way may decode the path before it resolves dot
+    # segments, more than once, so look at it the same way.
+    decoded = relative
+    while (once_more := unquote(decoded)) != decoded:
+        decoded = once_more
+    # An empty segment is how an absolute URL ("https://host") or a
+    # scheme-relative one ("//host") shows up here.
+    segments = decoded.replace("\\", "/").split("/")
+    if any(part in ("", ".", "..") for part in segments):
+        raise ValueError(
+            f"path must be relative to the API root, such as '/projects', without '..', "
+            f"empty segments or a host: {path!r}"
+        )
+    return f"{_api_root(proxy_base_url)}/{relative}"
+
+
+# Methods HTTP defines as safe to repeat. A POST that timed out may have run.
+_REPEATABLE_METHODS = {"GET", "HEAD", "OPTIONS", "PUT", "DELETE"}
+
+
+def _management_call(
+    config: Config,
+    method: str,
+    path: str,
+    json: Any,
+    params: Mapping[str, Any] | None,
+    idempotency_key: str | None,
+) -> dict[str, Any]:
+    """The ``_send`` arguments for a public ``request()`` call."""
+    method = method.upper()
+    headers = _sdk_headers(config.api_key)
+    if idempotency_key is not None:
+        headers["Idempotency-Key"] = idempotency_key
+    call: dict[str, Any] = {
+        "method": method,
+        "url": _management_url(config.base_url, path),
+        "headers": headers,
+        "repeatable": idempotency_key is not None or method in _REPEATABLE_METHODS,
+    }
+    if json is not None:
+        call["json"] = json
+    if params is not None:
+        call["params"] = {name: value for name, value in params.items() if value is not None}
+    return call
+
+
+def _should_retry(response: httpx.Response, repeatable: bool) -> bool:
+    """Whether another attempt may succeed and cannot do the work twice.
+
+    A 429 was refused before any work, so even a POST may be sent again.
+    """
+    return (
+        response.status_code in _RETRYABLE_STATUS_CODES
+        and (repeatable or response.status_code == 429)
+        and not _is_non_retryable_error(response)
+    )
+
+
+def _retry_delay(response: httpx.Response, config: Config, attempt: int) -> float:
+    delay = _retry_after_seconds(response)
+    return config.retry_delay * (2**attempt) if delay is None else delay
+
+
+def _decode(response: httpx.Response) -> Any:
+    """The JSON of a success, ``None`` for a 204, or the error as an exception."""
+    if response.status_code >= 400:
+        raise _parse_error(response)
+    if response.status_code == 204:
+        return None
+    if response.status_code >= 300:
+        # Never followed: the API key would go to wherever it points.
+        raise PromptGuardError(
+            message=(
+                f"API answered {response.status_code}, a redirect, which the SDK does not "
+                "follow. Check base_url."
+            ),
+            code="INVALID_RESPONSE",
+            status_code=response.status_code,
+            **error_fields(response),
+        )
+    try:
+        return response.json()
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise PromptGuardError(
+            message=f"API returned a {response.status_code} with a non-JSON body",
+            code="INVALID_RESPONSE",
+            status_code=response.status_code,
+            **error_fields(response),
+        ) from exc
 
 
 def _init_config(
@@ -426,49 +534,61 @@ class PromptGuard:
         self.agent = Agent(self)
         self.redteam = RedTeam(self)
 
-    def _request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
-        url = f"{self.config.base_url}{path}"
-        headers = _sdk_headers(self.config.api_key)
-        last_exc: Exception | None = None
+    def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json: Any = None,
+        params: Mapping[str, Any] | None = None,
+        idempotency_key: str | None = None,
+    ) -> Any:
+        """Call any ``/api/v1`` endpoint and return its JSON, or ``None`` on a 204.
 
-        for attempt in range(self.config.max_retries + 1):
+        ``path`` is relative to the API root (``"/projects"``); the full path
+        the API reference prints (``"/api/v1/projects"``) works too. An
+        absolute URL, a ``..`` or a query string in it is refused with
+        ``ValueError``: pass the query as ``params``. Percent-encode an id you
+        did not make (``urllib.parse.quote(id, safe="")``).
+
+        A failed POST or PATCH is sent again only after a 429, because it may
+        have run; pass ``idempotency_key`` and it is retried like any other
+        method. The SDK never makes one up. Streaming endpoints are not
+        supported.
+
+        Raises :class:`PromptGuardError` for any error the API returns.
+        """
+        call = _management_call(self.config, method, path, json, params, idempotency_key)
+        return self._send(**call)
+
+    def _request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+        data: dict[str, Any] = self._send(
+            method,
+            f"{self.config.base_url}{path}",
+            headers=_sdk_headers(self.config.api_key),
+            repeatable=True,
+            **kwargs,
+        )
+        return data
+
+    def _send(
+        self, method: str, url: str, *, headers: dict[str, str], repeatable: bool, **kwargs: Any
+    ) -> Any:
+        attempt = 0
+        while True:
+            last = attempt >= self.config.max_retries
             try:
                 response = self._http.request(method, url, headers=headers, **kwargs)
-            except httpx.TransportError as exc:
-                last_exc = exc
-                if attempt < self.config.max_retries:
-                    time.sleep(self.config.retry_delay * (2**attempt))
-                    continue
-                raise
-
-            if (
-                response.status_code in _RETRYABLE_STATUS_CODES
-                and attempt < self.config.max_retries
-                and not _is_non_retryable_error(response)
-            ):
-                delay = _retry_after_seconds(response)
-                if delay is None:
-                    delay = self.config.retry_delay * (2**attempt)
-                time.sleep(delay)
-                continue
-
-            if response.status_code >= 400:
-                raise _parse_error(response)
-
-            try:
-                data: dict[str, Any] = response.json()
-            except (json.JSONDecodeError, ValueError) as exc:
-                raise PromptGuardError(
-                    message=f"API returned a {response.status_code} with a non-JSON body",
-                    code="INVALID_RESPONSE",
-                    status_code=response.status_code,
-                    **error_fields(response),
-                ) from exc
-            return data
-
-        if last_exc:
-            raise last_exc
-        raise PromptGuardError(message="Max retries exceeded", code="MAX_RETRIES", status_code=0)
+            except httpx.TransportError:
+                if last or not repeatable:
+                    raise
+                delay = self.config.retry_delay * (2**attempt)
+            else:
+                if last or not _should_retry(response, repeatable):
+                    return _decode(response)
+                delay = _retry_delay(response, self.config, attempt)
+            time.sleep(delay)
+            attempt += 1
 
     def close(self) -> None:
         self._http.close()
@@ -669,49 +789,61 @@ class PromptGuardAsync:
         self.agent = AsyncAgent(self)
         self.redteam = AsyncRedTeam(self)
 
-    async def _request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
-        url = f"{self.config.base_url}{path}"
-        headers = _sdk_headers(self.config.api_key)
-        last_exc: Exception | None = None
+    async def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json: Any = None,
+        params: Mapping[str, Any] | None = None,
+        idempotency_key: str | None = None,
+    ) -> Any:
+        """Call any ``/api/v1`` endpoint and return its JSON, or ``None`` on a 204.
 
-        for attempt in range(self.config.max_retries + 1):
+        ``path`` is relative to the API root (``"/projects"``); the full path
+        the API reference prints (``"/api/v1/projects"``) works too. An
+        absolute URL, a ``..`` or a query string in it is refused with
+        ``ValueError``: pass the query as ``params``. Percent-encode an id you
+        did not make (``urllib.parse.quote(id, safe="")``).
+
+        A failed POST or PATCH is sent again only after a 429, because it may
+        have run; pass ``idempotency_key`` and it is retried like any other
+        method. The SDK never makes one up. Streaming endpoints are not
+        supported.
+
+        Raises :class:`PromptGuardError` for any error the API returns.
+        """
+        call = _management_call(self.config, method, path, json, params, idempotency_key)
+        return await self._send(**call)
+
+    async def _request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+        data: dict[str, Any] = await self._send(
+            method,
+            f"{self.config.base_url}{path}",
+            headers=_sdk_headers(self.config.api_key),
+            repeatable=True,
+            **kwargs,
+        )
+        return data
+
+    async def _send(
+        self, method: str, url: str, *, headers: dict[str, str], repeatable: bool, **kwargs: Any
+    ) -> Any:
+        attempt = 0
+        while True:
+            last = attempt >= self.config.max_retries
             try:
                 response = await self._http.request(method, url, headers=headers, **kwargs)
-            except httpx.TransportError as exc:
-                last_exc = exc
-                if attempt < self.config.max_retries:
-                    await asyncio.sleep(self.config.retry_delay * (2**attempt))
-                    continue
-                raise
-
-            if (
-                response.status_code in _RETRYABLE_STATUS_CODES
-                and attempt < self.config.max_retries
-                and not _is_non_retryable_error(response)
-            ):
-                delay = _retry_after_seconds(response)
-                if delay is None:
-                    delay = self.config.retry_delay * (2**attempt)
-                await asyncio.sleep(delay)
-                continue
-
-            if response.status_code >= 400:
-                raise _parse_error(response)
-
-            try:
-                data: dict[str, Any] = response.json()
-            except (json.JSONDecodeError, ValueError) as exc:
-                raise PromptGuardError(
-                    message=f"API returned a {response.status_code} with a non-JSON body",
-                    code="INVALID_RESPONSE",
-                    status_code=response.status_code,
-                    **error_fields(response),
-                ) from exc
-            return data
-
-        if last_exc:
-            raise last_exc
-        raise PromptGuardError(message="Max retries exceeded", code="MAX_RETRIES", status_code=0)
+            except httpx.TransportError:
+                if last or not repeatable:
+                    raise
+                delay = self.config.retry_delay * (2**attempt)
+            else:
+                if last or not _should_retry(response, repeatable):
+                    return _decode(response)
+                delay = _retry_delay(response, self.config, attempt)
+            await asyncio.sleep(delay)
+            attempt += 1
 
     async def close(self) -> None:
         await self._http.aclose()
