@@ -620,6 +620,31 @@ async with PromptGuardAsync(api_key="pg_live_xxx") as pg:
 Requires an API key with the `proxy` scope (an unrestricted key also works).
 Device/scan-only credentials cannot reach these endpoints.
 
+## Managing API Keys
+
+```python
+from promptguard import PromptGuard
+
+pg = PromptGuard(api_key="pg_live_xxx")  # a key with keys:write
+
+made = pg.api_keys.create(
+    "batch",
+    permissions=["scan:write"],
+    expires_at="2026-12-31T00:00:00Z",
+)
+print(made["prefix"], "in", made["project_name"])  # made["key"] is returned this once
+
+for key in pg.api_keys.list():
+    print(key["name"], key["prefix"], key["last_used_at"])
+
+pg.api_keys.delete(made["id"])
+```
+
+These act in the organization your key acts in, and a key creates only keys
+within its own scopes, expiry and caps. For a first key, run
+`promptguard key create` in the [CLI](https://docs.promptguard.co/tools/cli#create-a-key):
+you approve it in your browser.
+
 ## Async Support
 
 The `PromptGuardAsync` client provides a fully asynchronous interface for non-blocking usage in async applications:

@@ -11,7 +11,7 @@ import json
 import math
 import os
 import time
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Iterator, Sequence
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, cast
@@ -379,6 +379,70 @@ class RedTeam:
         )
 
 
+def _new_key_body(
+    name: str,
+    permissions: Sequence[str],
+    project_id: str | None,
+    expires_at: datetime | str | None,
+    monthly_request_cap: int | None,
+) -> dict[str, Any]:
+    # The API reads no permissions as full access, until 2027-02-06. A key made
+    # from code names what it may reach.
+    if not permissions:
+        raise ValueError(
+            "permissions must name at least one scope, such as ['scan:write', 'proxy:write']"
+        )
+    body: dict[str, Any] = {"name": name, "permissions": [*permissions]}
+    if project_id is not None:
+        body["project_id"] = project_id
+    if expires_at is not None:
+        body["expires_at"] = (
+            expires_at.isoformat() if isinstance(expires_at, datetime) else expires_at
+        )
+    if monthly_request_cap is not None:
+        body["monthly_request_cap"] = monthly_request_cap
+    return body
+
+
+class ApiKeys:
+    """Manage API keys, in the organization the client's own key acts in.
+
+    Needs a key with ``keys:read`` to list and ``keys:write`` to create and
+    delete. A key creates only keys within its own scopes, expiry and caps.
+
+    For a first key, or one you approve by hand, use ``promptguard key create``
+    in the CLI: an SDK has no browser to ask you in.
+    """
+
+    def __init__(self, client: "PromptGuard"):
+        self._client = client
+
+    def list(self) -> "list[dict[str, Any]]":
+        """The keys you created in this organization. Never their secrets."""
+        return cast("list[dict[str, Any]]", self._client._request("GET", "/api-keys"))
+
+    def create(
+        self,
+        name: str,
+        *,
+        permissions: Sequence[str],
+        project_id: str | None = None,
+        expires_at: datetime | str | None = None,
+        monthly_request_cap: int | None = None,
+    ) -> dict[str, Any]:
+        """Create a key. Its secret is ``["key"]``, returned this once.
+
+        Never retried: a create whose answer was lost may have made a key, and
+        a second one would leave the first with nobody holding it.
+        """
+        body = _new_key_body(name, permissions, project_id, expires_at, monthly_request_cap)
+        return self._client._request("POST", "/api-keys", retry=False, json=body)
+
+    def delete(self, key_id: str) -> None:
+        """Delete a key. It stops working at once."""
+        self._client._request("DELETE", f"/api-keys/{quote(key_id, safe='')}")
+
+
 # ── Sync Client ────────────────────────────────────────────────────────────
 
 
@@ -420,25 +484,30 @@ class PromptGuard:
         self.security = Security(self)
         self.agent = Agent(self)
         self.redteam = RedTeam(self)
+        self.api_keys = ApiKeys(self)
 
-    def _request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+    def _request(
+        self, method: str, path: str, *, retry: bool = True, **kwargs: Any
+    ) -> dict[str, Any]:
         url = f"{self.config.base_url}{path}"
         headers = _sdk_headers(self.config.api_key)
         last_exc: Exception | None = None
 
-        for attempt in range(self.config.max_retries + 1):
+        max_retries = self.config.max_retries if retry else 0
+
+        for attempt in range(max_retries + 1):
             try:
                 response = self._http.request(method, url, headers=headers, **kwargs)
             except httpx.TransportError as exc:
                 last_exc = exc
-                if attempt < self.config.max_retries:
+                if attempt < max_retries:
                     time.sleep(self.config.retry_delay * (2**attempt))
                     continue
                 raise
 
             if (
                 response.status_code in _RETRYABLE_STATUS_CODES
-                and attempt < self.config.max_retries
+                and attempt < max_retries
                 and not _is_non_retryable_error(response)
             ):
                 delay = _retry_after_seconds(response)
@@ -449,6 +518,9 @@ class PromptGuard:
 
             if response.status_code >= 400:
                 raise _parse_error(response)
+
+            if response.status_code == 204:
+                return {}
 
             try:
                 data: dict[str, Any] = response.json()
@@ -622,6 +694,31 @@ class AsyncRedTeam:
         )
 
 
+class AsyncApiKeys:
+    """Async counterpart of :class:`ApiKeys`."""
+
+    def __init__(self, client: "PromptGuardAsync"):
+        self._client = client
+
+    async def list(self) -> "list[dict[str, Any]]":
+        return cast("list[dict[str, Any]]", await self._client._request("GET", "/api-keys"))
+
+    async def create(
+        self,
+        name: str,
+        *,
+        permissions: Sequence[str],
+        project_id: str | None = None,
+        expires_at: datetime | str | None = None,
+        monthly_request_cap: int | None = None,
+    ) -> dict[str, Any]:
+        body = _new_key_body(name, permissions, project_id, expires_at, monthly_request_cap)
+        return await self._client._request("POST", "/api-keys", retry=False, json=body)
+
+    async def delete(self, key_id: str) -> None:
+        await self._client._request("DELETE", f"/api-keys/{quote(key_id, safe='')}")
+
+
 # ── Async Client ───────────────────────────────────────────────────────────
 
 
@@ -662,25 +759,30 @@ class PromptGuardAsync:
         self.security = AsyncSecurity(self)
         self.agent = AsyncAgent(self)
         self.redteam = AsyncRedTeam(self)
+        self.api_keys = AsyncApiKeys(self)
 
-    async def _request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+    async def _request(
+        self, method: str, path: str, *, retry: bool = True, **kwargs: Any
+    ) -> dict[str, Any]:
         url = f"{self.config.base_url}{path}"
         headers = _sdk_headers(self.config.api_key)
         last_exc: Exception | None = None
 
-        for attempt in range(self.config.max_retries + 1):
+        max_retries = self.config.max_retries if retry else 0
+
+        for attempt in range(max_retries + 1):
             try:
                 response = await self._http.request(method, url, headers=headers, **kwargs)
             except httpx.TransportError as exc:
                 last_exc = exc
-                if attempt < self.config.max_retries:
+                if attempt < max_retries:
                     await asyncio.sleep(self.config.retry_delay * (2**attempt))
                     continue
                 raise
 
             if (
                 response.status_code in _RETRYABLE_STATUS_CODES
-                and attempt < self.config.max_retries
+                and attempt < max_retries
                 and not _is_non_retryable_error(response)
             ):
                 delay = _retry_after_seconds(response)
@@ -691,6 +793,9 @@ class PromptGuardAsync:
 
             if response.status_code >= 400:
                 raise _parse_error(response)
+
+            if response.status_code == 204:
+                return {}
 
             try:
                 data: dict[str, Any] = response.json()
