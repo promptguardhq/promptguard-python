@@ -509,6 +509,30 @@ with GuardClient(api_key="pg_live_xxx") as guard:
 
 `GuardClient` also works as an async context manager (`async with GuardClient(...) as guard:` + `await guard.scan_async(...)`). If you keep a long-lived client instead, call `guard.close()` (or `await guard.aclose()`) when done.
 
+### Many items
+
+`scan_many` (and `await guard.scan_many_async(...)`) scans an iterable of
+strings or message lists, several at a time, and answers in input order:
+
+```python
+with GuardClient() as guard:
+    results = guard.scan_many((row["text"] for row in rows), concurrency=8)  # 1 to 16
+
+for result in results:
+    if result.error:
+        print(result.index, "not scanned:", result.error.code, result.error)
+    elif result.decision.blocked:
+        print(result.index, "blocked:", result.decision.threat_type)
+```
+
+Every item is one billed scan. One that fails has an `error` and no `decision`,
+never an allow (`fail_open` does not apply here), and the others are unaffected.
+A rate limit is waited out, at most 60 seconds and three times an item; a timeout
+or a 5xx is not retried, because it may have been billed. A refusal that would
+meet every item (a 401, `scope_denied`, a spent quota) stops the run: the items
+not yet sent carry that same error, unsent and unbilled. The iterable is read no
+further ahead than `concurrency`.
+
 Or via HTTP directly (any language):
 
 ```bash
@@ -711,7 +735,8 @@ The path is relative to the API root: an absolute URL, a `..` or a query string
 is a `ValueError` (pass `params=`), and redirects are not followed, so the key
 is only sent to the host in your `base_url`. An `Idempotency-Key` is sent only
 when you give one. Without it, a management POST that timed out or got a 5xx
-is not retried, because it may have run.
+is not retried, because it may have run. A replay needs the same API key and the
+identical request (method, path and body): a key belongs to one operation.
 
 **Pagination:** `iter()` follows the cursor and yields records, oldest first.
 To pick up later where you stopped, page with `list()` and keep `next_cursor`.

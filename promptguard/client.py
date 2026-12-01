@@ -18,7 +18,13 @@ from urllib.parse import quote, unquote, urlsplit, urlunsplit
 import httpx
 
 from promptguard import _resources
-from promptguard._errors import error_dict, error_fields, response_body, retry_after
+from promptguard._errors import (
+    NON_RETRYABLE_ERROR_CODES,
+    error_dict,
+    error_fields,
+    response_body,
+    retry_after,
+)
 from promptguard._version import __version__
 from promptguard.config import Config
 from promptguard.generated.api_types import ScanResponse
@@ -26,19 +32,6 @@ from promptguard.guard import event_page_url
 
 _SDK_LANG = "python"
 _RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
-# Refusals no retry window cures: each waits for a person (a payment, a higher
-# cap, a new month), so retrying only delays the error the caller needs to see.
-# ``bot_detected`` is here because an automatic retry is the behaviour it
-# flagged. The Retry column of the error catalogue decides what belongs:
-# https://docs.promptguard.co/production/error-handling
-_NON_RETRYABLE_ERROR_CODES = {
-    "monthly_quota_exceeded",
-    "spending_limit_exceeded",
-    "api_key_request_cap_exceeded",
-    "subscription_inactive",
-    "upstream_spend_cap_reached",
-    "bot_detected",
-}
 
 
 class PromptGuardError(Exception):
@@ -138,8 +131,8 @@ def _parse_error(response: httpx.Response) -> PromptGuardError:
 def _is_non_retryable_error(response: httpx.Response) -> bool:
     """True when the response carries an error code we must not retry."""
     err = error_dict(response_body(response))
-    return err.get("code") in _NON_RETRYABLE_ERROR_CODES or (
-        err.get("type") in _NON_RETRYABLE_ERROR_CODES
+    return err.get("code") in NON_RETRYABLE_ERROR_CODES or (
+        err.get("type") in NON_RETRYABLE_ERROR_CODES
     )
 
 

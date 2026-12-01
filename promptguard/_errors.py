@@ -8,6 +8,20 @@ from typing import Any, TypedDict
 
 import httpx
 
+# Refusals no retry window cures: each waits for a person (a payment, a higher
+# cap, a new month), so retrying only delays the error the caller needs to see.
+# ``bot_detected`` is here because an automatic retry is the behaviour it
+# flagged. The Retry column of the error catalogue decides what belongs:
+# https://docs.promptguard.co/production/error-handling
+NON_RETRYABLE_ERROR_CODES = {
+    "monthly_quota_exceeded",
+    "spending_limit_exceeded",
+    "api_key_request_cap_exceeded",
+    "subscription_inactive",
+    "upstream_spend_cap_reached",
+    "bot_detected",
+}
+
 
 class ErrorFields(TypedDict):
     """The fields ``PromptGuardError`` and ``GuardApiError`` have in common."""
@@ -78,20 +92,20 @@ def error_fields(response: httpx.Response) -> ErrorFields:
     details = err.get("details")
     header_wait = _seconds(retry_after(response))
     return ErrorFields(
-        doc_url=_text(err.get("doc_url")),
+        doc_url=text(err.get("doc_url")),
         details=details if isinstance(details, list) else None,
-        param=_text(err.get("param")) or _first_field(details),
+        param=text(err.get("param")) or _first_field(details),
         # error_id equals the header; it is all a proxy that drops headers leaves.
-        request_id=_text(response.headers.get("X-Request-ID")) or _text(err.get("error_id")),
+        request_id=text(response.headers.get("X-Request-ID")) or text(err.get("error_id")),
         retry_after=_seconds(err.get("retry_after")) if header_wait is None else header_wait,
-        resets_at=_text(err.get("resets_at")),
-        reactivate_url=_text(err.get("reactivate_url")),
-        on_demand_url=_text(err.get("on_demand_url")),
+        resets_at=text(err.get("resets_at")),
+        reactivate_url=text(err.get("reactivate_url")),
+        on_demand_url=text(err.get("on_demand_url")),
         body=body,
     )
 
 
-def _text(value: object) -> str | None:
+def text(value: object) -> str | None:
     return value if isinstance(value, str) and value else None
 
 

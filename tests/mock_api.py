@@ -51,20 +51,29 @@ class MockApi:
             return self._run_sync(PromptGuard(**client_args), call)
         return asyncio.run(self._run_async(client_args, call))
 
-    def guard(self, kind: str, call: Callable[[Any], Any]) -> Any:
+    def guard(self, kind: str, messages: Any) -> Any:
         """A ``GuardClient`` scan, sync or async, against this API."""
+        name = "scan" if kind == "sync" else "scan_async"
+        return self.guard_call(kind, lambda g: getattr(g, name)(messages))
+
+    def scan_many(self, kind: str, items: Any, **kwargs: Any) -> Any:
+        name = "scan_many" if kind == "sync" else "scan_many_async"
+        return self.guard_call(kind, lambda g: getattr(g, name)(items, **kwargs))
+
+    def guard_call(self, kind: str, call: Callable[[GuardClient], Any]) -> Any:
+        """``call(guard)`` on a client of this API, awaited for ``async``."""
         with GuardClient(api_key=KEY, base_url=BASE_URL) as guard:
             transport = httpx.MockTransport(self._answer)
             if kind == "sync":
                 guard._sync_client = httpx.Client(transport=transport)
-                return guard.scan(call)
+                return call(guard)
 
-            async def scan() -> Any:
+            async def run() -> Any:
                 async with httpx.AsyncClient(transport=transport) as client:
                     with patch.object(guard, "_ensure_async_client", return_value=client):
-                        return await guard.scan_async(call)
+                        return await call(guard)
 
-            return asyncio.run(scan())
+            return asyncio.run(run())
 
     def _run_sync(self, client: PromptGuard, call: Callable[[Any], Any]) -> Any:
         with client, patch("time.sleep", side_effect=self.sleeps.append):

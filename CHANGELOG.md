@@ -34,6 +34,11 @@ names as the Node SDK, in its case.
 - **`GuardDecision` carries** `reason`, `flagged`, `unscanned`, `unavailable`,
   `skipped`, `basis`, `detectors_agreeing`, `billed_tokens`, `entitlement` and
   `raw`. An `allow` with a non-empty `unscanned` is not clean.
+- **`GuardClient.scan_many` and `scan_many_async`** scan an iterable several
+  items at a time (`concurrency`, 1 to 16) and return a `ScanManyResult` per
+  item, in input order: a `decision` or an `error`, never an assumed allow. A
+  rate limit is waited out; a spent quota or a refused key stops the run before
+  it sends the rest.
 - **`python -m promptguard verify [--json]`**, exit 0 or 1.
 
 ### Changed

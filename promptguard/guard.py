@@ -7,16 +7,19 @@ decision (allow / block / redact).
 """
 
 import asyncio
+import contextlib
 import logging
 import threading
 import weakref
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterable, Mapping
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 import httpx
 
-from promptguard._errors import error_dict, error_fields
+from promptguard._errors import NON_RETRYABLE_ERROR_CODES, error_dict, error_fields, text
 from promptguard._resolve import resolve_credentials
 from promptguard._version import __version__
 
@@ -203,6 +206,105 @@ class GuardApiError(Exception):
         # The whole response body: JSON, or text when it was not JSON.
         self.body = body
         super().__init__(message)
+
+
+@dataclass(frozen=True)
+class ScanManyResult:
+    """One item's answer from ``scan_many``: a ``decision`` or an ``error``.
+
+    Exactly one of the two is set. ``index`` is the item's position in the
+    input.
+    """
+
+    index: int
+    decision: GuardDecision | None = None
+    error: GuardApiError | None = None
+
+
+_MAX_CONCURRENCY = 16
+_MAX_RATE_LIMIT_RETRIES = 3
+_MAX_RATE_LIMIT_WAIT = 60.0
+
+
+def _check_scan_many(items: object, concurrency: object) -> None:
+    if (
+        isinstance(concurrency, bool)
+        or not isinstance(concurrency, int)
+        or not 1 <= concurrency <= _MAX_CONCURRENCY
+    ):
+        raise ValueError(
+            f"concurrency must be a whole number from 1 to {_MAX_CONCURRENCY}, got {concurrency!r}"
+        )
+    if isinstance(items, str | bytes | Mapping):
+        raise TypeError("items must be an iterable of strings or message lists, not one item")
+
+
+def _item_messages(item: object, direction: str) -> list[dict[str, str]]:
+    if isinstance(item, str):
+        return [{"role": "assistant" if direction == "output" else "user", "content": item}]
+    if isinstance(item, list | tuple):
+        return list(item)
+    raise GuardApiError(
+        f"An item must be a string or a list of messages, got {type(item).__name__}"
+    )
+
+
+def _as_guard_error(exc: Exception) -> GuardApiError:
+    if isinstance(exc, GuardApiError):
+        return exc
+    error = GuardApiError(f"Scan failed: {exc}")
+    error.__cause__ = exc
+    return error
+
+
+def _refuses_the_key(error: GuardApiError) -> bool:
+    """Whether every other item would be refused the same way."""
+    return (
+        error.status_code == 401
+        or (error.status_code == 403 and error.code == "scope_denied")
+        or error.code in NON_RETRYABLE_ERROR_CODES
+    )
+
+
+def _rate_limit_wait(error: GuardApiError, attempt: int) -> float | None:
+    """Seconds before this item may be sent again, or ``None`` to give up on it.
+
+    Only a rate limit is waited out: a timeout or a 5xx may have been scanned,
+    and a second call would bill it twice.
+    """
+    if error.status_code != 429 or attempt >= _MAX_RATE_LIMIT_RETRIES:
+        return None
+    seconds = float(2**attempt) if error.retry_after is None else error.retry_after
+    return min(seconds, _MAX_RATE_LIMIT_WAIT)
+
+
+def _pause(stopped: threading.Event, seconds: float) -> None:
+    stopped.wait(seconds)
+
+
+async def _pause_async(stopped: asyncio.Event, seconds: float) -> None:
+    with contextlib.suppress(asyncio.TimeoutError):
+        await asyncio.wait_for(stopped.wait(), seconds)
+
+
+class _BulkRun:
+    """Whether a ``scan_many`` may still send, and why not once it may not."""
+
+    def __init__(self, stopped: threading.Event | asyncio.Event):
+        self._stopped = stopped
+        self.refusal: GuardApiError | None = None
+
+    def stop(self, refusal: GuardApiError) -> None:
+        if self.refusal is None:
+            self.refusal = refusal
+        self._stopped.set()
+
+    def next_wait(self, error: GuardApiError, attempt: int) -> float | None:
+        """What a failed attempt means: how long to wait, or ``None``: it is final."""
+        if _refuses_the_key(error):
+            self.stop(error)
+            return None
+        return None if self.refusal else _rate_limit_wait(error, attempt)
 
 
 async def _silent_aclose(client: httpx.AsyncClient) -> None:
@@ -395,8 +497,8 @@ class GuardClient:
             raise GuardApiError(
                 f"Guard API returned {resp.status_code}: {resp.text[:200]}",
                 status_code=resp.status_code,
-                code=err.get("code"),
-                type=err.get("type"),
+                code=text(err.get("code")),
+                type=text(err.get("type")),
                 **fields,
             )
         try:
@@ -454,6 +556,133 @@ class GuardClient:
         except Exception as exc:
             raise GuardApiError(f"Guard API call failed: {exc}") from exc
         return self._check_response(resp)
+
+    def scan_many(
+        self,
+        items: Iterable[str | list[dict[str, Any]]],
+        *,
+        direction: str = "input",
+        concurrency: int = 4,
+        model: str | None = None,
+        context: dict[str, Any] | None = None,
+    ) -> list[ScanManyResult]:
+        """Scan many items, several at a time; results come back in input order.
+
+        ``items`` yields strings (one user message each, or the assistant's for
+        ``direction="output"``) or message lists, and is read no further ahead
+        than ``concurrency`` (1 to 16). Every item is one billed scan.
+
+        An item's failure is its own ``error``, never an allow, whatever
+        ``fail_open`` says: that setting does not apply here. A rate limit is
+        waited out, up to three times an item; a timeout or a 5xx is not
+        retried, because it may have been scanned and billed. A refusal that
+        meets every item (a 401, ``scope_denied``, a spent quota) stops the
+        run: the items not yet sent get that same error, unsent and unbilled.
+        """
+        _check_scan_many(items, concurrency)
+        stopped = threading.Event()
+        run = _BulkRun(stopped)
+
+        def scan_item(index: int, item: object) -> ScanManyResult:
+            attempt = 0
+            error: GuardApiError | None = None
+            while run.refusal is None:
+                try:
+                    messages = _item_messages(item, direction)
+                    decision = self.scan(messages, direction, model, context)
+                    return ScanManyResult(index, decision=decision)
+                except Exception as exc:
+                    error = _as_guard_error(exc)
+                seconds = run.next_wait(error, attempt)
+                if seconds is None:
+                    break
+                _pause(stopped, seconds)
+                attempt += 1
+            return ScanManyResult(index, error=error or run.refusal)
+
+        results: list[Future[ScanManyResult] | ScanManyResult] = []
+        running: set[Future[ScanManyResult]] = set()
+        source = iter(items)
+        with ThreadPoolExecutor(concurrency, thread_name_prefix="promptguard-scan") as pool:
+            try:
+                while True:
+                    if len(running) >= concurrency:
+                        running = wait(running, return_when=FIRST_COMPLETED).not_done
+                    # Read in the caller's thread: the iterable may belong to it.
+                    try:
+                        item = next(source)
+                    except StopIteration:
+                        break
+                    if run.refusal is not None:
+                        results.append(ScanManyResult(len(results), error=run.refusal))
+                        continue
+                    future = pool.submit(scan_item, len(results), item)
+                    running.add(future)
+                    results.append(future)
+                wait(running)
+            except BaseException:
+                # The iterable raised, or Ctrl-C: end the waits and send no more.
+                run.stop(GuardApiError("scan_many was interrupted"))
+                raise
+        return [r if isinstance(r, ScanManyResult) else r.result() for r in results]
+
+    async def scan_many_async(
+        self,
+        items: Iterable[str | list[dict[str, Any]]],
+        *,
+        direction: str = "input",
+        concurrency: int = 4,
+        model: str | None = None,
+        context: dict[str, Any] | None = None,
+    ) -> list[ScanManyResult]:
+        """Async counterpart of :meth:`scan_many`, which documents it."""
+        _check_scan_many(items, concurrency)
+        stopped = asyncio.Event()
+        run = _BulkRun(stopped)
+
+        async def scan_item(index: int, item: object) -> ScanManyResult:
+            attempt = 0
+            error: GuardApiError | None = None
+            while run.refusal is None:
+                try:
+                    messages = _item_messages(item, direction)
+                    decision = await self.scan_async(messages, direction, model, context)
+                    return ScanManyResult(index, decision=decision)
+                except Exception as exc:
+                    error = _as_guard_error(exc)
+                seconds = run.next_wait(error, attempt)
+                if seconds is None:
+                    break
+                await _pause_async(stopped, seconds)
+                attempt += 1
+            return ScanManyResult(index, error=error or run.refusal)
+
+        results: list[asyncio.Task[ScanManyResult] | ScanManyResult] = []
+        running: set[asyncio.Task[ScanManyResult]] = set()
+        source = iter(items)
+        try:
+            while True:
+                if len(running) >= concurrency:
+                    _, running = await asyncio.wait(running, return_when=asyncio.FIRST_COMPLETED)
+                try:
+                    item = next(source)
+                except StopIteration:
+                    break
+                if run.refusal is not None:
+                    results.append(ScanManyResult(len(results), error=run.refusal))
+                    continue
+                task = asyncio.create_task(scan_item(len(results), item))
+                running.add(task)
+                results.append(task)
+            if running:
+                await asyncio.wait(running)
+        finally:
+            # Only non-empty when the iterable raised or this call was cancelled.
+            unfinished = [task for task in running if not task.done()]
+            for task in unfinished:
+                task.cancel()
+            await asyncio.gather(*unfinished, return_exceptions=True)
+        return [r if isinstance(r, ScanManyResult) else r.result() for r in results]
 
     @staticmethod
     def _build_payload(
