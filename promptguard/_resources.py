@@ -4,14 +4,21 @@ Each method is one documented endpoint and returns its JSON, typed with the
 generated API types. The docstrings name the API key scope each needs, as the
 dashboard's **Restrict key** names them; an unrestricted key holds them all
 except ``export``, which only a SIEM export key has.
+
+A write refused ``approval_required`` waits for a person. Once they approve it,
+the identical call with ``approval_id`` runs, once.
 """
 
 from __future__ import annotations
 
+import asyncio
+import time
 from datetime import datetime
+from time import monotonic
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, cast
 from urllib.parse import quote
 
+from promptguard._errors import retry_after
 from promptguard.generated.api_types import (
     AuditEventRecord,
     AuditExportPage,
@@ -22,6 +29,8 @@ from promptguard.generated.api_types import (
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator, Sequence
+
+    import httpx
 
     from promptguard.client import PromptGuard, PromptGuardAsync
     from promptguard.generated.api_types import (
@@ -49,6 +58,21 @@ def _project_path(project_id: str, suffix: str = "") -> str:
     if not project_id:
         raise ValueError("project_id is empty")
     return f"/projects/{quote(project_id, safe='')}{suffix}"
+
+
+def _approval_path(approval_id: str, suffix: str = "") -> str:
+    if not approval_id:
+        raise ValueError("approval_id is empty")
+    return f"/approvals/{quote(approval_id, safe='')}{suffix}"
+
+
+def _approval_wait(response: httpx.Response, approval_id: str, deadline: float) -> float:
+    """Seconds until the next look at a pending approval: the API's pace, bounded."""
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise TimeoutError(f"Approval {approval_id} is still pending")
+    seconds = retry_after(response)
+    return min(60.0, max(1.0, 5.0 if seconds is None else seconds), remaining)
 
 
 def _export_params(
@@ -106,6 +130,7 @@ class Projects:
         use_case: str | None = None,
         strictness_level: Literal["strict", "moderate", "permissive"] | None = None,
         idempotency_key: str | None = None,
+        approval_id: str | None = None,
     ) -> ProjectResponse:
         """Create a project, held to the plan's project cap. Needs ``projects:write``.
 
@@ -122,12 +147,13 @@ class Projects:
                 strictness_level=strictness_level,
             ),
             idempotency_key=idempotency_key,
+            approval_id=approval_id,
         )
         return cast("ProjectResponse", data)
 
-    def delete(self, project_id: str) -> None:
+    def delete(self, project_id: str, *, approval_id: str | None = None) -> None:
         """Delete a project. Needs ``projects:write``."""
-        self._client.request("DELETE", _project_path(project_id))
+        self._client.request("DELETE", _project_path(project_id), approval_id=approval_id)
 
 
 class Guardrails:
@@ -147,6 +173,7 @@ class Guardrails:
         guardrails: GuardrailsConfig,
         *,
         idempotency_key: str | None = None,
+        approval_id: str | None = None,
     ) -> GuardrailsResponse:
         """Replace the whole configuration. Needs ``policies:write``.
 
@@ -157,6 +184,7 @@ class Guardrails:
             _project_path(project_id, "/guardrails"),
             json={"guardrails": guardrails},
             idempotency_key=idempotency_key,
+            approval_id=approval_id,
         )
         return cast("GuardrailsResponse", data)
 
@@ -285,6 +313,7 @@ class Overlays:
         project_id: str | None = None,
         acknowledge_loosening: bool | None = None,
         idempotency_key: str | None = None,
+        approval_id: str | None = None,
     ) -> OverlayOut:
         """Make the overlay active, as a new version. Needs ``policies:write``.
 
@@ -301,6 +330,7 @@ class Overlays:
                 acknowledge_loosening=acknowledge_loosening,
             ),
             idempotency_key=idempotency_key,
+            approval_id=approval_id,
         )
         return cast("OverlayOut", data)
 
@@ -333,6 +363,44 @@ class Mcp:
         return cast("ManifestScanResponse", data)
 
 
+class Approvals:
+    """Writes that wait for a person. Nothing here can approve one."""
+
+    def __init__(self, client: PromptGuard):
+        self._client = client
+
+    def get(self, approval_id: str) -> dict[str, Any]:
+        """The approval: ``status``, the ``change`` it is for, and ``approval_url``.
+
+        ``status`` is ``pending``, ``approved``, ``declined``, ``cancelled``,
+        ``used`` or ``expired``.
+        """
+        data = self._client.request("GET", _approval_path(approval_id))
+        return cast("dict[str, Any]", data)
+
+    def cancel(self, approval_id: str) -> dict[str, Any]:
+        """Withdraw a request for approval."""
+        data = self._client.request("POST", _approval_path(approval_id, "/cancel"))
+        return cast("dict[str, Any]", data)
+
+    def wait(self, approval_id: str, timeout: float = 1800) -> dict[str, Any]:
+        """Wait until the approval is no longer pending, and return it.
+
+        Check ``status``: only ``approved`` means the write may be sent, and
+        this does not send it. Polls at the API's ``Retry-After`` (5 seconds
+        without one, never under 1 or over 60). Raises ``TimeoutError`` when
+        it is still pending after ``timeout`` seconds; it stays open.
+        """
+        path = _approval_path(approval_id)
+        deadline = monotonic() + timeout
+        while True:
+            data, response = self._client._get(path)
+            approval = cast("dict[str, Any]", data)
+            if approval.get("status") != "pending":
+                return approval
+            time.sleep(_approval_wait(response, approval_id, deadline))
+
+
 # Async mirrors of the classes above.
 
 
@@ -360,6 +428,7 @@ class AsyncProjects:
         use_case: str | None = None,
         strictness_level: Literal["strict", "moderate", "permissive"] | None = None,
         idempotency_key: str | None = None,
+        approval_id: str | None = None,
     ) -> ProjectResponse:
         """Create a project, held to the plan's project cap. Needs ``projects:write``.
 
@@ -376,12 +445,13 @@ class AsyncProjects:
                 strictness_level=strictness_level,
             ),
             idempotency_key=idempotency_key,
+            approval_id=approval_id,
         )
         return cast("ProjectResponse", data)
 
-    async def delete(self, project_id: str) -> None:
+    async def delete(self, project_id: str, *, approval_id: str | None = None) -> None:
         """Delete a project. Needs ``projects:write``."""
-        await self._client.request("DELETE", _project_path(project_id))
+        await self._client.request("DELETE", _project_path(project_id), approval_id=approval_id)
 
 
 class AsyncGuardrails:
@@ -401,6 +471,7 @@ class AsyncGuardrails:
         guardrails: GuardrailsConfig,
         *,
         idempotency_key: str | None = None,
+        approval_id: str | None = None,
     ) -> GuardrailsResponse:
         """Replace the whole configuration. Needs ``policies:write``.
 
@@ -411,6 +482,7 @@ class AsyncGuardrails:
             _project_path(project_id, "/guardrails"),
             json={"guardrails": guardrails},
             idempotency_key=idempotency_key,
+            approval_id=approval_id,
         )
         return cast("GuardrailsResponse", data)
 
@@ -540,6 +612,7 @@ class AsyncOverlays:
         project_id: str | None = None,
         acknowledge_loosening: bool | None = None,
         idempotency_key: str | None = None,
+        approval_id: str | None = None,
     ) -> OverlayOut:
         """Make the overlay active, as a new version. Needs ``policies:write``.
 
@@ -556,6 +629,7 @@ class AsyncOverlays:
                 acknowledge_loosening=acknowledge_loosening,
             ),
             idempotency_key=idempotency_key,
+            approval_id=approval_id,
         )
         return cast("OverlayOut", data)
 
@@ -586,3 +660,41 @@ class AsyncMcp:
             idempotency_key=idempotency_key,
         )
         return cast("ManifestScanResponse", data)
+
+
+class AsyncApprovals:
+    """Writes that wait for a person. Nothing here can approve one."""
+
+    def __init__(self, client: PromptGuardAsync):
+        self._client = client
+
+    async def get(self, approval_id: str) -> dict[str, Any]:
+        """The approval: ``status``, the ``change`` it is for, and ``approval_url``.
+
+        ``status`` is ``pending``, ``approved``, ``declined``, ``cancelled``,
+        ``used`` or ``expired``.
+        """
+        data = await self._client.request("GET", _approval_path(approval_id))
+        return cast("dict[str, Any]", data)
+
+    async def cancel(self, approval_id: str) -> dict[str, Any]:
+        """Withdraw a request for approval."""
+        data = await self._client.request("POST", _approval_path(approval_id, "/cancel"))
+        return cast("dict[str, Any]", data)
+
+    async def wait(self, approval_id: str, timeout: float = 1800) -> dict[str, Any]:
+        """Wait until the approval is no longer pending, and return it.
+
+        Check ``status``: only ``approved`` means the write may be sent, and
+        this does not send it. Polls at the API's ``Retry-After`` (5 seconds
+        without one, never under 1 or over 60). Raises ``TimeoutError`` when
+        it is still pending after ``timeout`` seconds; it stays open.
+        """
+        path = _approval_path(approval_id)
+        deadline = monotonic() + timeout
+        while True:
+            data, response = await self._client._get(path)
+            approval = cast("dict[str, Any]", data)
+            if approval.get("status") != "pending":
+                return approval
+            await asyncio.sleep(_approval_wait(response, approval_id, deadline))

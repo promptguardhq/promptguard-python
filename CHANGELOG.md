@@ -39,6 +39,11 @@ names as the Node SDK, in its case.
   item, in input order: a `decision` or an `error`, never an assumed allow. A
   rate limit is waited out; a spent quota or a refused key stops the run before
   it sends the rest.
+- **Approvals.** A risky write by an agent's key is refused
+  `approval_required`: `PromptGuardError` carries `approval_id`, `approval_url`
+  and `expires_at`; `approvals.get`, `.cancel` and `.wait` follow it; and
+  `request()` and every write that changes configuration take `approval_id` to
+  run the identical call once a person approved it.
 - **`python -m promptguard verify [--json]`**, exit 0 or 1.
 
 ### Changed

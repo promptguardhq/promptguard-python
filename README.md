@@ -711,6 +711,7 @@ with PromptGuard() as pg:  # PROMPTGUARD_API_KEY
 | `overlays.preview(delta, ...)`, `.apply(name, delta, ...)` | `policies:write` |
 | `usage.stats()` | `usage:read` |
 | `mcp.scan_manifest(tools, ...)` | `scan:write` |
+| `approvals.get(id)`, `.cancel(id)`, `.wait(id)` | the key whose write was refused |
 | `events`, `alerts`, `audit_events`: `.list()`, `.iter()` | a SIEM export key |
 
 A key made with the dashboard's defaults holds scan and proxy only. One that
@@ -738,6 +739,27 @@ when you give one. Without it, a management POST that timed out or got a 5xx
 is not retried, because it may have run. A replay needs the same API key and the
 identical request (method, path and body): a key belongs to one operation.
 
+**Approvals:** a risky write by an agent's key is refused `approval_required`
+until a person approves it. Show them `approval_url`, wait, and repeat the
+identical call with the approval:
+
+```python
+try:
+    pg.projects.delete(project_id)
+except PromptGuardError as e:
+    if e.code != "approval_required":
+        raise
+    print("Waiting for approval:", e.approval_url)
+    approval = pg.approvals.wait(e.approval_id)  # TimeoutError after 1800 s
+    if approval["status"] == "approved":
+        pg.projects.delete(project_id, approval_id=approval["id"])
+```
+
+`wait()` only reads: it never approves and never sends the write. An approval
+runs once, so a call that carries one is not repeated after a timeout or a 5xx.
+`projects.create`, `projects.delete`, `guardrails.update`, `overlays.apply` and
+`request()` take `approval_id`; `approvals.cancel(id)` withdraws the request.
+
 **Pagination:** `iter()` follows the cursor and yields records, oldest first.
 To pick up later where you stopped, page with `list()` and keep `next_cursor`.
 
@@ -761,6 +783,7 @@ with PromptGuard(api_key=export_key) as siem:
 | `retry_after`, `resets_at` | Seconds to wait, as sent (a spent quota's can be weeks), and when a cap resets |
 | `reactivate_url`, `on_demand_url` | Where a person fixes a subscription or turns on overage |
 | `request_id` | Quote it to support |
+| `approval_id`, `approval_url`, `expires_at` | On `approval_required` (`PromptGuardError` only): what to wait for, and where a person decides it |
 | `body` | The whole response body |
 
 ```python

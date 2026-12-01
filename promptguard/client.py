@@ -24,6 +24,7 @@ from promptguard._errors import (
     error_fields,
     response_body,
     retry_after,
+    text,
 )
 from promptguard._version import __version__
 from promptguard.config import Config
@@ -58,6 +59,9 @@ class PromptGuardError(Exception):
         reactivate_url: str | None = None,
         on_demand_url: str | None = None,
         body: Any = None,
+        approval_id: str | None = None,
+        approval_url: str | None = None,
+        expires_at: str | None = None,
     ):
         self.message = message
         self.code = code
@@ -85,6 +89,11 @@ class PromptGuardError(Exception):
         self.on_demand_url = on_demand_url
         # The whole response body: JSON, or text when it was not JSON.
         self.body = body
+        # On ``approval_required``: the approval to wait for, the page a person
+        # decides it on, and when it lapses.
+        self.approval_id = approval_id
+        self.approval_url = approval_url
+        self.expires_at = expires_at
         super().__init__(f"{code}: {message}")
 
 
@@ -124,6 +133,9 @@ def _parse_error(response: httpx.Response) -> PromptGuardError:
         # every proxy response that recorded an event.
         dashboard_url=event_page_url(err.get("dashboard_url"))
         or event_page_url(response.headers.get("x-promptguard-dashboard-url")),
+        approval_id=text(err.get("approval_id")),
+        approval_url=event_page_url(err.get("approval_url")),
+        expires_at=text(err.get("expires_at")),
         **fields,
     )
 
@@ -229,17 +241,23 @@ def _management_call(
     json: Any,
     params: Mapping[str, Any] | None,
     idempotency_key: str | None,
+    approval_id: str | None,
 ) -> dict[str, Any]:
-    """The ``_send`` arguments for a public ``request()`` call."""
+    """The ``_exchange`` arguments for a public ``request()`` call."""
     method = method.upper()
     headers = _sdk_headers(config.api_key)
     if idempotency_key is not None:
         headers["Idempotency-Key"] = idempotency_key
+    if approval_id is not None:
+        headers["PromptGuard-Approval"] = approval_id
     call: dict[str, Any] = {
         "method": method,
         "url": _management_url(config.base_url, path),
         "headers": headers,
-        "repeatable": idempotency_key is not None or method in _REPEATABLE_METHODS,
+        # An approval is good for one run: a repeat of a write that ran would
+        # be refused as approval_invalid and hide that it succeeded.
+        "repeatable": idempotency_key is not None
+        or (approval_id is None and method in _REPEATABLE_METHODS),
     }
     if json is not None:
         call["json"] = json
@@ -536,6 +554,7 @@ class PromptGuard:
         self.audit_events = _resources.AuditEvents(self)
         self.overlays = _resources.Overlays(self)
         self.mcp = _resources.Mcp(self)
+        self.approvals = _resources.Approvals(self)
 
     def request(
         self,
@@ -545,6 +564,7 @@ class PromptGuard:
         json: Any = None,
         params: Mapping[str, Any] | None = None,
         idempotency_key: str | None = None,
+        approval_id: str | None = None,
     ) -> Any:
         """Call any ``/api/v1`` endpoint and return its JSON, or ``None`` on a 204.
 
@@ -556,27 +576,39 @@ class PromptGuard:
 
         A failed POST or PATCH is sent again only after a 429, because it may
         have run; pass ``idempotency_key`` and it is retried like any other
-        method. The SDK never makes one up. Streaming endpoints are not
+        method. The SDK never makes one up. ``approval_id`` sends the approval a
+        person gave (``PromptGuard-Approval``) with the identical request that
+        was refused ``approval_required``. Streaming endpoints are not
         supported.
 
         Raises :class:`PromptGuardError` for any error the API returns.
         """
-        call = _management_call(self.config, method, path, json, params, idempotency_key)
-        return self._send(**call)
+        call = _management_call(
+            self.config, method, path, json, params, idempotency_key, approval_id
+        )
+        return _decode(self._exchange(**call))
+
+    def _get(self, path: str) -> tuple[Any, httpx.Response]:
+        """A management GET's JSON and response, for a caller that needs headers."""
+        call = _management_call(self.config, "GET", path, None, None, None, None)
+        response = self._exchange(**call)
+        return _decode(response), response
 
     def _request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
-        data: dict[str, Any] = self._send(
+        response = self._exchange(
             method,
             f"{self.config.base_url}{path}",
             headers=_sdk_headers(self.config.api_key),
             repeatable=True,
             **kwargs,
         )
+        data: dict[str, Any] = _decode(response)
         return data
 
-    def _send(
+    def _exchange(
         self, method: str, url: str, *, headers: dict[str, str], repeatable: bool, **kwargs: Any
-    ) -> Any:
+    ) -> httpx.Response:
+        """Send, retrying what may be sent again, and return the last response."""
         attempt = 0
         while True:
             last = attempt >= self.config.max_retries
@@ -588,7 +620,7 @@ class PromptGuard:
                 delay = self.config.retry_delay * (2**attempt)
             else:
                 if last or not _should_retry(response, repeatable):
-                    return _decode(response)
+                    return response
                 delay = _retry_delay(response, self.config, attempt)
             time.sleep(delay)
             attempt += 1
@@ -800,6 +832,7 @@ class PromptGuardAsync:
         self.audit_events = _resources.AsyncAuditEvents(self)
         self.overlays = _resources.AsyncOverlays(self)
         self.mcp = _resources.AsyncMcp(self)
+        self.approvals = _resources.AsyncApprovals(self)
 
     async def request(
         self,
@@ -809,6 +842,7 @@ class PromptGuardAsync:
         json: Any = None,
         params: Mapping[str, Any] | None = None,
         idempotency_key: str | None = None,
+        approval_id: str | None = None,
     ) -> Any:
         """Call any ``/api/v1`` endpoint and return its JSON, or ``None`` on a 204.
 
@@ -820,27 +854,39 @@ class PromptGuardAsync:
 
         A failed POST or PATCH is sent again only after a 429, because it may
         have run; pass ``idempotency_key`` and it is retried like any other
-        method. The SDK never makes one up. Streaming endpoints are not
+        method. The SDK never makes one up. ``approval_id`` sends the approval a
+        person gave (``PromptGuard-Approval``) with the identical request that
+        was refused ``approval_required``. Streaming endpoints are not
         supported.
 
         Raises :class:`PromptGuardError` for any error the API returns.
         """
-        call = _management_call(self.config, method, path, json, params, idempotency_key)
-        return await self._send(**call)
+        call = _management_call(
+            self.config, method, path, json, params, idempotency_key, approval_id
+        )
+        return _decode(await self._exchange(**call))
+
+    async def _get(self, path: str) -> tuple[Any, httpx.Response]:
+        """A management GET's JSON and response, for a caller that needs headers."""
+        call = _management_call(self.config, "GET", path, None, None, None, None)
+        response = await self._exchange(**call)
+        return _decode(response), response
 
     async def _request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
-        data: dict[str, Any] = await self._send(
+        response = await self._exchange(
             method,
             f"{self.config.base_url}{path}",
             headers=_sdk_headers(self.config.api_key),
             repeatable=True,
             **kwargs,
         )
+        data: dict[str, Any] = _decode(response)
         return data
 
-    async def _send(
+    async def _exchange(
         self, method: str, url: str, *, headers: dict[str, str], repeatable: bool, **kwargs: Any
-    ) -> Any:
+    ) -> httpx.Response:
+        """Send, retrying what may be sent again, and return the last response."""
         attempt = 0
         while True:
             last = attempt >= self.config.max_retries
@@ -852,7 +898,7 @@ class PromptGuardAsync:
                 delay = self.config.retry_delay * (2**attempt)
             else:
                 if last or not _should_retry(response, repeatable):
-                    return _decode(response)
+                    return response
                 delay = _retry_delay(response, self.config, attempt)
             await asyncio.sleep(delay)
             attempt += 1
