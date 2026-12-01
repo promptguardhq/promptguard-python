@@ -655,7 +655,98 @@ pg = PromptGuard(
 )
 ```
 
-Retries use exponential backoff starting from `retry_delay`. Transient errors are retried: network timeouts, 5xx responses, and 429 rate limits (honoring a `Retry-After` header when present, capped at 60s). Other client errors (4xx) fail immediately, as does a 429 that signals hard quota exhaustion.
+Retries use exponential backoff starting from `retry_delay`. Transient errors are retried: network timeouts, 5xx responses, and 429 rate limits (honoring a `Retry-After` header when present, capped at 60s). Other client errors (4xx) fail immediately, and so does a refusal no wait fixes:
+`monthly_quota_exceeded`, `spending_limit_exceeded`,
+`api_key_request_cap_exceeded`, `subscription_inactive`,
+`upstream_spend_cap_reached` and `bot_detected`.
+
+## For agents
+
+`PromptGuard` and `PromptGuardAsync` (await the same names) also operate an
+account, so an agent needs neither the dashboard nor a hand-built HTTP call.
+
+```python
+from promptguard import PromptGuard, PromptGuardError
+
+with PromptGuard() as pg:  # PROMPTGUARD_API_KEY
+    project = pg.projects.create("support-bot", fail_mode="closed")
+    print(pg.usage.stats()["remaining"])
+
+    # update() replaces the whole configuration: change what get() returned
+    config = pg.guardrails.get(project["id"])["guardrails"]
+    config["prompt_injection"]["level"] = "strict"
+    pg.guardrails.update(project["id"], config)
+```
+
+| Methods | Scope the key needs |
+|---|---|
+| `projects.list()`, `.get(id)` | `projects:read` |
+| `projects.create(name, ...)`, `.delete(id)` | `projects:write` |
+| `guardrails.get(project_id)` | `policies:read` |
+| `guardrails.update(project_id, guardrails)` | `policies:write` |
+| `overlays.preview(delta, ...)`, `.apply(name, delta, ...)` | `policies:write` |
+| `usage.stats()` | `usage:read` |
+| `mcp.scan_manifest(tools, ...)` | `scan:write` |
+| `events`, `alerts`, `audit_events`: `.list()`, `.iter()` | a SIEM export key |
+
+A key made with the dashboard's defaults holds scan and proxy only. One that
+lacks a scope gets `scope_denied`, whose message names it. An export key reads
+its three resources and nothing else, so it needs a client of its own.
+
+**Results** are the API's JSON, typed as dicts in
+`promptguard.generated.api_types`. A `GuardDecision` has the response as
+`.raw`, and `allowed` alone is not "clean": read `.flagged`, `.unscanned` and
+`.unavailable` too.
+
+**Any other endpoint:** `request()` reaches every `/api/v1` path the
+[API reference](https://docs.promptguard.co/api-reference/introduction) lists
+(streams excepted), and returns `None` on a 204.
+
+```python
+active = pg.request("GET", "/overlays/active")
+pg.request("POST", "/agent/trace", json=trace, idempotency_key="trace-42")
+```
+
+The path is relative to the API root: an absolute URL, a `..` or a query string
+is a `ValueError` (pass `params=`), and redirects are not followed, so the key
+is only sent to the host in your `base_url`. An `Idempotency-Key` is sent only
+when you give one. Without it, a management POST that timed out or got a 5xx
+is not retried, because it may have run.
+
+**Pagination:** `iter()` follows the cursor and yields records, oldest first.
+To pick up later where you stopped, page with `list()` and keep `next_cursor`.
+
+```python
+with PromptGuard(api_key=export_key) as siem:
+    for event in siem.events.iter(since="2026-11-01T00:00:00Z"):
+        print(event["event_id"], event["decision"])
+
+    page = siem.alerts.list(cursor=saved_cursor, limit=500)
+    saved_cursor = page["next_cursor"]  # read on while page["has_more"]
+```
+
+**Errors:** branch on `code`, never on the message. `PromptGuardError` and
+`GuardApiError` carry the same fields, each `None` when the API did not send it:
+
+| Field | What it holds |
+|---|---|
+| `code`, `status_code` | What went wrong |
+| `doc_url` | The error's cause and fix |
+| `param`, `details` | The field that failed validation (`messages.0.role`), and all of them |
+| `retry_after`, `resets_at` | Seconds to wait, as sent (a spent quota's can be weeks), and when a cap resets |
+| `reactivate_url`, `on_demand_url` | Where a person fixes a subscription or turns on overage |
+| `request_id` | Quote it to support |
+| `body` | The whole response body |
+
+```python
+try:
+    pg.projects.create("support-bot")
+except PromptGuardError as e:
+    print(e.code, e.param, e.doc_url, e.request_id)
+```
+
+`python -m promptguard verify --json` runs [`verify()`](#confirming-protection-is-actually-live)
+from a shell: exit 0 when no check failed, 1 otherwise.
 
 ## Configuration
 

@@ -13,6 +13,38 @@ survives three releases is a changelog nobody is maintaining.
 
 ## [Unreleased]
 
+**An agent can operate an account with the SDK.** Management methods, a
+`request()` for every other endpoint, and errors that say what to do next. Same
+names as the Node SDK, in its case.
+
+### Added
+
+- **Management on `PromptGuard` and `PromptGuardAsync`:** `projects`
+  (`list`, `get`, `create`, `delete`), `guardrails` (`get`, `update`),
+  `usage.stats`, `overlays` (`preview`, `apply`), `mcp.scan_manifest`, and
+  `events`, `alerts` and `audit_events` (`list`, and `iter`, which follows the
+  cursor). Each docstring names the scope the key needs.
+- **`client.request(method, path, *, json, params, idempotency_key)`** reaches
+  any `/api/v1` endpoint. It refuses a path that names a host or climbs out of
+  `/api/v1`, returns `None` on a 204, and repeats a POST or PATCH that may have
+  run only when given an idempotency key, which the SDK never makes up.
+- **`PromptGuardError` and `GuardApiError` carry** `doc_url`, `details`,
+  `param`, `request_id`, `retry_after`, `resets_at`, `reactivate_url`,
+  `on_demand_url` and `body`; `GuardApiError` also `code` and `type`.
+- **`GuardDecision` carries** `reason`, `flagged`, `unscanned`, `unavailable`,
+  `skipped`, `basis`, `detectors_agreeing`, `billed_tokens`, `entitlement` and
+  `raw`. An `allow` with a non-empty `unscanned` is not clean.
+- **`python -m promptguard verify [--json]`**, exit 0 or 1.
+
+### Changed
+
+- **Four more refusals are raised at once instead of after up to three
+  minutes of retries:** `api_key_request_cap_exceeded`,
+  `subscription_inactive`, `upstream_spend_cap_reached` and `bot_detected`.
+- **A redirect is always an error (`INVALID_RESPONSE`).** One with a JSON body
+  was returned as if it were the result. Redirects were never followed and
+  still are not. A 204 from an older method is now `None` instead of an error.
+
 ## [2.7.0] - 2026-11-13
 
 **A block links to its event.** Block errors and every Guard decision carry the
