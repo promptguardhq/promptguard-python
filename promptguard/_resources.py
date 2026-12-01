@@ -9,7 +9,7 @@ except ``export``, which only a SIEM export key has.
 from __future__ import annotations
 
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Generic, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, cast
 from urllib.parse import quote
 
 from promptguard.generated.api_types import (
@@ -21,10 +21,21 @@ from promptguard.generated.api_types import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterator
+    from collections.abc import AsyncIterator, Iterator, Sequence
 
     from promptguard.client import PromptGuard, PromptGuardAsync
-    from promptguard.generated.api_types import GuardrailsResponse, UsageStatsResponse
+    from promptguard.generated.api_types import (
+        GuardrailsConfig,
+        GuardrailsResponse,
+        ManifestScanResponse,
+        McpOtherServer,
+        McpTool,
+        OverlayDelta,
+        OverlayOut,
+        SampleSource,
+        ShadowReportOut,
+        UsageStatsResponse,
+    )
 
 # Spelled out here because a class with a ``list`` method cannot name the
 # builtin in its own annotations.
@@ -66,6 +77,11 @@ def _next_page(page: Any, params: dict[str, Any]) -> dict[str, Any] | None:
     return {**params, "since": None, "cursor": cursor}
 
 
+def _given(**fields: Any) -> dict[str, Any]:
+    """A request body of the fields that were given; the API defaults the rest."""
+    return {name: value for name, value in fields.items() if value is not None}
+
+
 class Projects:
     """The projects of the Organization the API key belongs to."""
 
@@ -81,6 +97,38 @@ class Projects:
         data = self._client.request("GET", _project_path(project_id))
         return cast("ProjectResponse", data)
 
+    def create(
+        self,
+        name: str,
+        *,
+        description: str | None = None,
+        fail_mode: Literal["open", "closed"] | None = None,
+        use_case: str | None = None,
+        strictness_level: Literal["strict", "moderate", "permissive"] | None = None,
+        idempotency_key: str | None = None,
+    ) -> ProjectResponse:
+        """Create a project, held to the plan's project cap. Needs ``projects:write``.
+
+        Not retried after a timeout or a 5xx unless ``idempotency_key`` is given.
+        """
+        data = self._client.request(
+            "POST",
+            "/projects",
+            json=_given(
+                name=name,
+                description=description,
+                fail_mode=fail_mode,
+                use_case=use_case,
+                strictness_level=strictness_level,
+            ),
+            idempotency_key=idempotency_key,
+        )
+        return cast("ProjectResponse", data)
+
+    def delete(self, project_id: str) -> None:
+        """Delete a project. Needs ``projects:write``."""
+        self._client.request("DELETE", _project_path(project_id))
+
 
 class Guardrails:
     """A project's guardrail configuration."""
@@ -91,6 +139,25 @@ class Guardrails:
     def get(self, project_id: str) -> GuardrailsResponse:
         """The guardrails in effect, under ``guardrails``. Needs ``policies:read``."""
         data = self._client.request("GET", _project_path(project_id, "/guardrails"))
+        return cast("GuardrailsResponse", data)
+
+    def update(
+        self,
+        project_id: str,
+        guardrails: GuardrailsConfig,
+        *,
+        idempotency_key: str | None = None,
+    ) -> GuardrailsResponse:
+        """Replace the whole configuration. Needs ``policies:write``.
+
+        Not a merge: start from ``get(project_id)["guardrails"]`` and change that.
+        """
+        data = self._client.request(
+            "PUT",
+            _project_path(project_id, "/guardrails"),
+            json={"guardrails": guardrails},
+            idempotency_key=idempotency_key,
+        )
         return cast("GuardrailsResponse", data)
 
 
@@ -179,6 +246,93 @@ class AuditEvents(_Export[AuditExportPage, AuditEventRecord]):
     _PATH = "/audit-events"
 
 
+class Overlays:
+    """Policy overlays: changes tried on sample traffic, then applied."""
+
+    def __init__(self, client: PromptGuard):
+        self._client = client
+
+    def preview(
+        self,
+        delta: OverlayDelta,
+        *,
+        sample: SampleSource | None = None,
+        max_examples: int | None = None,
+        project_id: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> ShadowReportOut:
+        """What the overlay would change on ``sample``. Needs ``policies:write``.
+
+        The hosted API has no built-in corpus, the API's default sample: send
+        ``{"kind": "inline", "texts": [...]}`` or it answers
+        ``overlay_corpus_unavailable``.
+        """
+        data = self._client.request(
+            "POST",
+            "/overlays/preview",
+            json=_given(
+                delta=delta, sample=sample, max_examples=max_examples, project_id=project_id
+            ),
+            idempotency_key=idempotency_key,
+        )
+        return cast("ShadowReportOut", data)
+
+    def apply(
+        self,
+        name: str,
+        delta: OverlayDelta,
+        *,
+        project_id: str | None = None,
+        acknowledge_loosening: bool | None = None,
+        idempotency_key: str | None = None,
+    ) -> OverlayOut:
+        """Make the overlay active, as a new version. Needs ``policies:write``.
+
+        One that weakens protection is refused (``overlay_loosens_core_detectors``)
+        unless ``acknowledge_loosening`` is true.
+        """
+        data = self._client.request(
+            "POST",
+            "/overlays/apply",
+            json=_given(
+                name=name,
+                delta=delta,
+                project_id=project_id,
+                acknowledge_loosening=acknowledge_loosening,
+            ),
+            idempotency_key=idempotency_key,
+        )
+        return cast("OverlayOut", data)
+
+
+class Mcp:
+    """Checks on the MCP servers an agent uses."""
+
+    def __init__(self, client: PromptGuard):
+        self._client = client
+
+    def scan_manifest(
+        self,
+        tools: Sequence[McpTool],
+        *,
+        pin: str | None = None,
+        other_servers: Sequence[McpOtherServer] | None = None,
+        idempotency_key: str | None = None,
+    ) -> ManifestScanResponse:
+        """Scan a server's ``tools/list`` for poisoned tools and pin it. Needs ``scan:write``.
+
+        Pass the ``sha256`` an earlier scan returned as ``pin`` to learn whether
+        the list changed since. Counts one request against the plan.
+        """
+        data = self._client.request(
+            "POST",
+            "/mcp/manifest-scan",
+            json=_given(tools=tools, pin=pin, other_servers=other_servers),
+            idempotency_key=idempotency_key,
+        )
+        return cast("ManifestScanResponse", data)
+
+
 # Async mirrors of the classes above.
 
 
@@ -197,6 +351,38 @@ class AsyncProjects:
         data = await self._client.request("GET", _project_path(project_id))
         return cast("ProjectResponse", data)
 
+    async def create(
+        self,
+        name: str,
+        *,
+        description: str | None = None,
+        fail_mode: Literal["open", "closed"] | None = None,
+        use_case: str | None = None,
+        strictness_level: Literal["strict", "moderate", "permissive"] | None = None,
+        idempotency_key: str | None = None,
+    ) -> ProjectResponse:
+        """Create a project, held to the plan's project cap. Needs ``projects:write``.
+
+        Not retried after a timeout or a 5xx unless ``idempotency_key`` is given.
+        """
+        data = await self._client.request(
+            "POST",
+            "/projects",
+            json=_given(
+                name=name,
+                description=description,
+                fail_mode=fail_mode,
+                use_case=use_case,
+                strictness_level=strictness_level,
+            ),
+            idempotency_key=idempotency_key,
+        )
+        return cast("ProjectResponse", data)
+
+    async def delete(self, project_id: str) -> None:
+        """Delete a project. Needs ``projects:write``."""
+        await self._client.request("DELETE", _project_path(project_id))
+
 
 class AsyncGuardrails:
     """A project's guardrail configuration."""
@@ -207,6 +393,25 @@ class AsyncGuardrails:
     async def get(self, project_id: str) -> GuardrailsResponse:
         """The guardrails in effect, under ``guardrails``. Needs ``policies:read``."""
         data = await self._client.request("GET", _project_path(project_id, "/guardrails"))
+        return cast("GuardrailsResponse", data)
+
+    async def update(
+        self,
+        project_id: str,
+        guardrails: GuardrailsConfig,
+        *,
+        idempotency_key: str | None = None,
+    ) -> GuardrailsResponse:
+        """Replace the whole configuration. Needs ``policies:write``.
+
+        Not a merge: start from ``get(project_id)["guardrails"]`` and change that.
+        """
+        data = await self._client.request(
+            "PUT",
+            _project_path(project_id, "/guardrails"),
+            json={"guardrails": guardrails},
+            idempotency_key=idempotency_key,
+        )
         return cast("GuardrailsResponse", data)
 
 
@@ -294,3 +499,90 @@ class AsyncAuditEvents(_AsyncExport[AuditExportPage, AuditEventRecord]):
     """
 
     _PATH = "/audit-events"
+
+
+class AsyncOverlays:
+    """Policy overlays: changes tried on sample traffic, then applied."""
+
+    def __init__(self, client: PromptGuardAsync):
+        self._client = client
+
+    async def preview(
+        self,
+        delta: OverlayDelta,
+        *,
+        sample: SampleSource | None = None,
+        max_examples: int | None = None,
+        project_id: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> ShadowReportOut:
+        """What the overlay would change on ``sample``. Needs ``policies:write``.
+
+        The hosted API has no built-in corpus, the API's default sample: send
+        ``{"kind": "inline", "texts": [...]}`` or it answers
+        ``overlay_corpus_unavailable``.
+        """
+        data = await self._client.request(
+            "POST",
+            "/overlays/preview",
+            json=_given(
+                delta=delta, sample=sample, max_examples=max_examples, project_id=project_id
+            ),
+            idempotency_key=idempotency_key,
+        )
+        return cast("ShadowReportOut", data)
+
+    async def apply(
+        self,
+        name: str,
+        delta: OverlayDelta,
+        *,
+        project_id: str | None = None,
+        acknowledge_loosening: bool | None = None,
+        idempotency_key: str | None = None,
+    ) -> OverlayOut:
+        """Make the overlay active, as a new version. Needs ``policies:write``.
+
+        One that weakens protection is refused (``overlay_loosens_core_detectors``)
+        unless ``acknowledge_loosening`` is true.
+        """
+        data = await self._client.request(
+            "POST",
+            "/overlays/apply",
+            json=_given(
+                name=name,
+                delta=delta,
+                project_id=project_id,
+                acknowledge_loosening=acknowledge_loosening,
+            ),
+            idempotency_key=idempotency_key,
+        )
+        return cast("OverlayOut", data)
+
+
+class AsyncMcp:
+    """Checks on the MCP servers an agent uses."""
+
+    def __init__(self, client: PromptGuardAsync):
+        self._client = client
+
+    async def scan_manifest(
+        self,
+        tools: Sequence[McpTool],
+        *,
+        pin: str | None = None,
+        other_servers: Sequence[McpOtherServer] | None = None,
+        idempotency_key: str | None = None,
+    ) -> ManifestScanResponse:
+        """Scan a server's ``tools/list`` for poisoned tools and pin it. Needs ``scan:write``.
+
+        Pass the ``sha256`` an earlier scan returned as ``pin`` to learn whether
+        the list changed since. Counts one request against the plan.
+        """
+        data = await self._client.request(
+            "POST",
+            "/mcp/manifest-scan",
+            json=_given(tools=tools, pin=pin, other_servers=other_servers),
+            idempotency_key=idempotency_key,
+        )
+        return cast("ManifestScanResponse", data)

@@ -541,6 +541,8 @@ class PromptGuard:
         self.events = _resources.Events(self)
         self.alerts = _resources.Alerts(self)
         self.audit_events = _resources.AuditEvents(self)
+        self.overlays = _resources.Overlays(self)
+        self.mcp = _resources.Mcp(self)
 
     def request(
         self,
@@ -803,6 +805,8 @@ class PromptGuardAsync:
         self.events = _resources.AsyncEvents(self)
         self.alerts = _resources.AsyncAlerts(self)
         self.audit_events = _resources.AsyncAuditEvents(self)
+        self.overlays = _resources.AsyncOverlays(self)
+        self.mcp = _resources.AsyncMcp(self)
 
     async def request(
         self,

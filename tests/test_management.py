@@ -250,3 +250,108 @@ class TestIter:
         found, queries = self._iter(kind, resource, *pages)
         assert found == ([1] if cursor is None else [1, 2])
         assert len(queries) == len(found)
+
+
+DELTA = {"toxicity_threshold": 0.5}
+TOOLS = [{"name": "read_file"}]
+
+
+@both_clients
+class TestWrites:
+    @pytest.mark.parametrize(
+        ("call", "sent"),
+        [
+            (lambda c: c.projects.create("bot"), ("POST", "/projects", {"name": "bot"})),
+            (
+                lambda c: c.projects.create(
+                    "bot",
+                    description="d",
+                    fail_mode="closed",
+                    use_case="support_bot",
+                    strictness_level="strict",
+                ),
+                (
+                    "POST",
+                    "/projects",
+                    {
+                        "name": "bot",
+                        "description": "d",
+                        "fail_mode": "closed",
+                        "use_case": "support_bot",
+                        "strictness_level": "strict",
+                    },
+                ),
+            ),
+            (
+                lambda c: c.guardrails.update("p1", {"toxicity": {"enabled": False}}),
+                (
+                    "PUT",
+                    "/projects/p1/guardrails",
+                    {"guardrails": {"toxicity": {"enabled": False}}},
+                ),
+            ),
+            (
+                lambda c: c.overlays.preview(
+                    DELTA,
+                    sample={"kind": "inline", "texts": ["x"]},
+                    max_examples=2,
+                    project_id="p1",
+                ),
+                (
+                    "POST",
+                    "/overlays/preview",
+                    {
+                        "delta": DELTA,
+                        "sample": {"kind": "inline", "texts": ["x"]},
+                        "max_examples": 2,
+                        "project_id": "p1",
+                    },
+                ),
+            ),
+            (
+                lambda c: c.overlays.apply("tighter", DELTA),
+                ("POST", "/overlays/apply", {"name": "tighter", "delta": DELTA}),
+            ),
+            (
+                lambda c: c.overlays.apply("looser", DELTA, acknowledge_loosening=True),
+                (
+                    "POST",
+                    "/overlays/apply",
+                    {"name": "looser", "delta": DELTA, "acknowledge_loosening": True},
+                ),
+            ),
+            (
+                lambda c: c.mcp.scan_manifest(TOOLS),
+                ("POST", "/mcp/manifest-scan", {"tools": TOOLS}),
+            ),
+            (
+                lambda c: c.mcp.scan_manifest([], pin="a", other_servers=[]),
+                ("POST", "/mcp/manifest-scan", {"tools": [], "pin": "a", "other_servers": []}),
+            ),
+        ],
+    )
+    def test_each_write_sends_its_documented_body(self, kind, call, sent):
+        api = MockApi(OK)
+        assert api.run(kind, call) == {"ok": True}
+        assert _sent(api) == sent
+        assert "Idempotency-Key" not in api.requests[0].headers
+
+    def test_delete_returns_nothing(self, kind):
+        api = MockApi(httpx.Response(204))
+        assert api.run(kind, lambda c: c.projects.delete("p1")) is None
+        assert _sent(api) == ("DELETE", "/projects/p1", None)
+
+    @pytest.mark.parametrize(
+        "call",
+        [
+            lambda c: c.projects.create("bot", idempotency_key="k"),
+            lambda c: c.guardrails.update("p1", {}, idempotency_key="k"),
+            lambda c: c.overlays.preview(DELTA, idempotency_key="k"),
+            lambda c: c.overlays.apply("n", DELTA, idempotency_key="k"),
+            lambda c: c.mcp.scan_manifest(TOOLS, idempotency_key="k"),
+        ],
+    )
+    def test_the_callers_idempotency_key_is_sent(self, kind, call):
+        api = MockApi(OK)
+        api.run(kind, call)
+        assert api.requests[0].headers["Idempotency-Key"] == "k"
