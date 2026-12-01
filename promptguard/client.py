@@ -26,10 +26,19 @@ from promptguard.guard import event_page_url
 
 _SDK_LANG = "python"
 _RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
-# Codes signalling a hard quota exhaustion that won't recover within the retry
-# window: retrying just burns latency, so surface the error immediately.
-# Keep in sync with the generated QuotaErrorDetail codes (api_types.py).
-_NON_RETRYABLE_ERROR_CODES = {"monthly_quota_exceeded", "spending_limit_exceeded"}
+# Refusals no retry window cures: each waits for a person (a payment, a higher
+# cap, a new month), so retrying only delays the error the caller needs to see.
+# ``bot_detected`` is here because an automatic retry is the behaviour it
+# flagged. The Retry column of the error catalogue decides what belongs:
+# https://docs.promptguard.co/production/error-handling
+_NON_RETRYABLE_ERROR_CODES = {
+    "monthly_quota_exceeded",
+    "spending_limit_exceeded",
+    "api_key_request_cap_exceeded",
+    "subscription_inactive",
+    "upstream_spend_cap_reached",
+    "bot_detected",
+}
 
 
 class PromptGuardError(Exception):
