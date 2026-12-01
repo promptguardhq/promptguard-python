@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 
 import httpx
 import pytest
@@ -170,3 +171,82 @@ def test_the_older_methods_still_call_the_proxy(kind, call, method, path):
     api.run(kind, call)
     assert api.requests[0].method == method
     assert api.requests[0].url.raw_path.decode() == f"/api/v1/proxy{path}"
+
+
+def _sent(api: MockApi) -> tuple[str, str, object]:
+    request = api.requests[-1]
+    body = json.loads(request.content) if request.content else None
+    return request.method, str(request.url).removeprefix(BASE_URL), body
+
+
+@both_clients
+class TestReads:
+    @pytest.mark.parametrize(
+        ("call", "path"),
+        [
+            (lambda c: c.projects.list(), "/projects"),
+            (lambda c: c.projects.get("p 1"), "/projects/p%201"),
+            (lambda c: c.guardrails.get("p1"), "/projects/p1/guardrails"),
+            (lambda c: c.usage.stats(), "/usage/stats"),
+            (lambda c: c.events.list(), "/interactions"),
+            (lambda c: c.alerts.list(), "/alerts"),
+            (lambda c: c.audit_events.list(), "/audit-events"),
+            (
+                lambda c: c.events.list(since="2026-11-01Z", until="u", cursor="k", limit=5),
+                "/interactions?since=2026-11-01Z&until=u&cursor=k&limit=5",
+            ),
+            (
+                lambda c: c.alerts.list(since=datetime(2026, 11, 1, tzinfo=timezone.utc)),
+                "/alerts?since=2026-11-01T00%3A00%3A00%2B00%3A00",
+            ),
+        ],
+    )
+    def test_each_read_gets_its_endpoint(self, kind, call, path):
+        api = MockApi(OK)
+        assert api.run(kind, call) == {"ok": True}
+        assert _sent(api) == ("GET", path, None)
+
+    @pytest.mark.parametrize("project_id", ["", "..", "../api-keys", "a/../../b", "%2e%2e"])
+    def test_an_id_cannot_reach_another_endpoint(self, kind, project_id):
+        api = MockApi(OK)
+        with pytest.raises(ValueError, match=r"."):
+            api.run(kind, lambda c: c.projects.get(project_id))
+        assert api.requests == []
+
+
+def _page(events: list[int], cursor: str | None, more: bool) -> httpx.Response:
+    body = {"events": [{"event_id": e} for e in events], "next_cursor": cursor, "has_more": more}
+    return httpx.Response(200, json=body)
+
+
+@both_clients
+@pytest.mark.parametrize("resource", ["events", "alerts", "audit_events"])
+class TestIter:
+    def _iter(self, kind, resource, *pages, **filters):
+        api = MockApi(*pages)
+        found = api.run(kind, lambda c: getattr(c, resource).iter(**filters))
+        return [e["event_id"] for e in found], [dict(r.url.params) for r in api.requests]
+
+    def test_follows_the_cursor_while_there_is_more(self, kind, resource):
+        pages = [_page([1, 2], "c1", True), _page([], "c2", True), _page([3], "c3", False)]
+        found, queries = self._iter(kind, resource, *pages, since="s", until="u", limit=2)
+        assert found == [1, 2, 3]
+        # The cursor replaces since; until and limit still bound every page.
+        assert queries == [
+            {"since": "s", "until": "u", "limit": "2"},
+            {"cursor": "c1", "until": "u", "limit": "2"},
+            {"cursor": "c2", "until": "u", "limit": "2"},
+        ]
+
+    def test_starts_at_a_cursor(self, kind, resource):
+        assert self._iter(kind, resource, _page([4], "c5", False), cursor="c4") == (
+            [4],
+            [{"cursor": "c4"}],
+        )
+
+    @pytest.mark.parametrize("cursor", [None, "c1"])
+    def test_stops_rather_than_read_one_page_forever(self, kind, resource, cursor):
+        pages = [_page([1], cursor, True), _page([2], cursor, True)]
+        found, queries = self._iter(kind, resource, *pages)
+        assert found == ([1] if cursor is None else [1, 2])
+        assert len(queries) == len(found)

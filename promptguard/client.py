@@ -17,6 +17,7 @@ from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 import httpx
 
+from promptguard import _resources
 from promptguard._errors import error_dict, error_fields, response_body, retry_after
 from promptguard._version import __version__
 from promptguard.config import Config
@@ -533,6 +534,13 @@ class PromptGuard:
         self.security = Security(self)
         self.agent = Agent(self)
         self.redteam = RedTeam(self)
+        # Management, at the API root beside the proxy.
+        self.projects = _resources.Projects(self)
+        self.guardrails = _resources.Guardrails(self)
+        self.usage = _resources.Usage(self)
+        self.events = _resources.Events(self)
+        self.alerts = _resources.Alerts(self)
+        self.audit_events = _resources.AuditEvents(self)
 
     def request(
         self,
@@ -788,6 +796,13 @@ class PromptGuardAsync:
         self.security = AsyncSecurity(self)
         self.agent = AsyncAgent(self)
         self.redteam = AsyncRedTeam(self)
+        # Management, at the API root beside the proxy.
+        self.projects = _resources.AsyncProjects(self)
+        self.guardrails = _resources.AsyncGuardrails(self)
+        self.usage = _resources.AsyncUsage(self)
+        self.events = _resources.AsyncEvents(self)
+        self.alerts = _resources.AsyncAlerts(self)
+        self.audit_events = _resources.AsyncAuditEvents(self)
 
     async def request(
         self,
