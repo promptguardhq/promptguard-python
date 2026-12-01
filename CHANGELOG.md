@@ -38,9 +38,10 @@ names as the Node SDK, in its case.
 
 ### Changed
 
-- **Four more refusals are raised at once instead of after up to three
+- **Three more refusals are raised at once instead of after up to three
   minutes of retries:** `api_key_request_cap_exceeded`,
-  `subscription_inactive`, `upstream_spend_cap_reached` and `bot_detected`.
+  `subscription_inactive` and `bot_detected`. `upstream_spend_cap_reached`
+  (402 today, never retried) joins them whatever its status.
 - **A redirect is always an error (`INVALID_RESPONSE`).** One with a JSON body
   was returned as if it were the result. Redirects were never followed and
   still are not. A 204 from an older method is now `None` instead of an error.
