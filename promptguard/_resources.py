@@ -54,16 +54,13 @@ PageT = TypeVar("PageT", ExportPage, AuditExportPage)
 RecordT = TypeVar("RecordT", SiemEventRecord, AuditEventRecord)
 
 
-def _project_path(project_id: str, suffix: str = "") -> str:
-    if not project_id:
-        raise ValueError("project_id is empty")
-    return f"/projects/{quote(project_id, safe='')}{suffix}"
-
-
-def _approval_path(approval_id: str, suffix: str = "") -> str:
-    if not approval_id:
-        raise ValueError("approval_id is empty")
-    return f"/approvals/{quote(approval_id, safe='')}{suffix}"
+def _segment(value: str, name: str) -> str:
+    """``value`` as one path segment. Every path below is written out in full
+    around it, so a reader (or the platform's reachability check) sees the
+    whole route."""
+    if not value:
+        raise ValueError(f"{name} is empty")
+    return quote(value, safe="")
 
 
 def _approval_wait(response: httpx.Response, approval_id: str, deadline: float) -> float:
@@ -118,7 +115,7 @@ class Projects:
 
     def get(self, project_id: str) -> ProjectResponse:
         """One project. Needs ``projects:read``."""
-        data = self._client.request("GET", _project_path(project_id))
+        data = self._client.request("GET", f"/projects/{_segment(project_id, 'project_id')}")
         return cast("ProjectResponse", data)
 
     def create(
@@ -153,7 +150,9 @@ class Projects:
 
     def delete(self, project_id: str, *, approval_id: str | None = None) -> None:
         """Delete a project. Needs ``projects:write``."""
-        self._client.request("DELETE", _project_path(project_id), approval_id=approval_id)
+        self._client.request(
+            "DELETE", f"/projects/{_segment(project_id, 'project_id')}", approval_id=approval_id
+        )
 
 
 class Guardrails:
@@ -164,7 +163,9 @@ class Guardrails:
 
     def get(self, project_id: str) -> GuardrailsResponse:
         """The guardrails in effect, under ``guardrails``. Needs ``policies:read``."""
-        data = self._client.request("GET", _project_path(project_id, "/guardrails"))
+        data = self._client.request(
+            "GET", f"/projects/{_segment(project_id, 'project_id')}/guardrails"
+        )
         return cast("GuardrailsResponse", data)
 
     def update(
@@ -181,7 +182,7 @@ class Guardrails:
         """
         data = self._client.request(
             "PUT",
-            _project_path(project_id, "/guardrails"),
+            f"/projects/{_segment(project_id, 'project_id')}/guardrails",
             json={"guardrails": guardrails},
             idempotency_key=idempotency_key,
             approval_id=approval_id,
@@ -375,12 +376,14 @@ class Approvals:
         ``status`` is ``pending``, ``approved``, ``declined``, ``cancelled``,
         ``used`` or ``expired``.
         """
-        data = self._client.request("GET", _approval_path(approval_id))
+        data = self._client.request("GET", f"/approvals/{_segment(approval_id, 'approval_id')}")
         return cast("dict[str, Any]", data)
 
     def cancel(self, approval_id: str) -> dict[str, Any]:
         """Withdraw a request for approval."""
-        data = self._client.request("POST", _approval_path(approval_id, "/cancel"))
+        data = self._client.request(
+            "POST", f"/approvals/{_segment(approval_id, 'approval_id')}/cancel"
+        )
         return cast("dict[str, Any]", data)
 
     def wait(self, approval_id: str, timeout: float = 1800) -> dict[str, Any]:
@@ -391,7 +394,7 @@ class Approvals:
         without one, never under 1 or over 60). Raises ``TimeoutError`` when
         it is still pending after ``timeout`` seconds; it stays open.
         """
-        path = _approval_path(approval_id)
+        path = f"/approvals/{_segment(approval_id, 'approval_id')}"
         deadline = monotonic() + timeout
         while True:
             data, response = self._client._get(path)
@@ -416,7 +419,7 @@ class AsyncProjects:
 
     async def get(self, project_id: str) -> ProjectResponse:
         """One project. Needs ``projects:read``."""
-        data = await self._client.request("GET", _project_path(project_id))
+        data = await self._client.request("GET", f"/projects/{_segment(project_id, 'project_id')}")
         return cast("ProjectResponse", data)
 
     async def create(
@@ -451,7 +454,9 @@ class AsyncProjects:
 
     async def delete(self, project_id: str, *, approval_id: str | None = None) -> None:
         """Delete a project. Needs ``projects:write``."""
-        await self._client.request("DELETE", _project_path(project_id), approval_id=approval_id)
+        await self._client.request(
+            "DELETE", f"/projects/{_segment(project_id, 'project_id')}", approval_id=approval_id
+        )
 
 
 class AsyncGuardrails:
@@ -462,7 +467,9 @@ class AsyncGuardrails:
 
     async def get(self, project_id: str) -> GuardrailsResponse:
         """The guardrails in effect, under ``guardrails``. Needs ``policies:read``."""
-        data = await self._client.request("GET", _project_path(project_id, "/guardrails"))
+        data = await self._client.request(
+            "GET", f"/projects/{_segment(project_id, 'project_id')}/guardrails"
+        )
         return cast("GuardrailsResponse", data)
 
     async def update(
@@ -479,7 +486,7 @@ class AsyncGuardrails:
         """
         data = await self._client.request(
             "PUT",
-            _project_path(project_id, "/guardrails"),
+            f"/projects/{_segment(project_id, 'project_id')}/guardrails",
             json={"guardrails": guardrails},
             idempotency_key=idempotency_key,
             approval_id=approval_id,
@@ -674,12 +681,16 @@ class AsyncApprovals:
         ``status`` is ``pending``, ``approved``, ``declined``, ``cancelled``,
         ``used`` or ``expired``.
         """
-        data = await self._client.request("GET", _approval_path(approval_id))
+        data = await self._client.request(
+            "GET", f"/approvals/{_segment(approval_id, 'approval_id')}"
+        )
         return cast("dict[str, Any]", data)
 
     async def cancel(self, approval_id: str) -> dict[str, Any]:
         """Withdraw a request for approval."""
-        data = await self._client.request("POST", _approval_path(approval_id, "/cancel"))
+        data = await self._client.request(
+            "POST", f"/approvals/{_segment(approval_id, 'approval_id')}/cancel"
+        )
         return cast("dict[str, Any]", data)
 
     async def wait(self, approval_id: str, timeout: float = 1800) -> dict[str, Any]:
@@ -690,7 +701,7 @@ class AsyncApprovals:
         without one, never under 1 or over 60). Raises ``TimeoutError`` when
         it is still pending after ``timeout`` seconds; it stays open.
         """
-        path = _approval_path(approval_id)
+        path = f"/approvals/{_segment(approval_id, 'approval_id')}"
         deadline = monotonic() + timeout
         while True:
             data, response = await self._client._get(path)
