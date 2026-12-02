@@ -13,6 +13,8 @@ survives three releases is a changelog nobody is maintaining.
 
 ## [Unreleased]
 
+## [2.8.0] - 2026-12-02
+
 **An agent can operate an account with the SDK.** Management methods, a
 `request()` for every other endpoint, and errors that say what to do next. Same
 names as the Node SDK, in its case.
