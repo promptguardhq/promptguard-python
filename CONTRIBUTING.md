@@ -36,7 +36,7 @@ The project uses [Ruff](https://docs.astral.sh/ruff/) for both linting and forma
 
 ### Pre-commit Hooks
 
-Pre-commit runs automatically on every commit after `pre-commit install`. Hooks include:
+After `pre-commit install`, these hooks run on every commit:
 
 - Trailing whitespace removal
 - End-of-file fixer
@@ -46,7 +46,13 @@ Pre-commit runs automatically on every commit after `pre-commit install`. Hooks 
 - Private key detection
 - Ruff lint (with auto-fix)
 - Ruff format
-- gitleaks secret scan of the commits being pushed (a pre-push hook, installed by the same `pre-commit install`)
+- Agent files load and resolve (`scripts/check_agent_files.py`)
+- No em or en dashes (`scripts/check_no_dashes.py`)
+
+and these on every push (pre-push hooks, installed by the same `pre-commit install`):
+
+- The whole local gate, `bash scripts/check.sh`
+- gitleaks secret scan of the commits being pushed
 
 To run manually:
 
@@ -110,7 +116,7 @@ CI runs on every push to `main` and on PRs (`.github/workflows/ci.yml`):
 
 | Job | What it does |
 |---|---|
-| **Lint & Format** | `ruff check .` + `ruff format --check .`, using the `[dev]` ruff pin read from `pyproject.toml` |
+| **Lint & Format** | The no-GitHub-secrets, agent-file and no-dashes checks, then `ruff check .` + `ruff format --check .`, using the `[dev]` ruff pin read from `pyproject.toml` |
 | **Type Check** | `mypy promptguard` |
 | **Test** | `pytest` with coverage (`--cov-fail-under=60`) on Python 3.10, 3.11, 3.12, 3.13, 3.14 |
 | **LangChain extras floor** | The LangChain tests on Python 3.10 against the lowest `langchain-core` the `all` extra allows |
