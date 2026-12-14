@@ -147,6 +147,7 @@ The release workflow (`.github/workflows/release.yml`):
 1. Validates (CHANGELOG has an entry for the version, ruff lint, ruff format, pytest, build)
 2. Checks if the version already exists on PyPI
 3. Publishes via PyPI Trusted Publishing (OIDC, no token needed)
+4. Announces the published version in Slack `#releases` (`scripts/post-release.sh`), best effort: a failed post warns and never fails the release
 
 Trusted Publishing requires the PyPI project to have a configured trusted publisher for `promptguardhq/promptguard-python` with workflow `release.yml`.
 
