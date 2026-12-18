@@ -64,6 +64,7 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+      issues: write
       pull-requests: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -168,13 +169,19 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git config user.name "github-actions[bot]"
 
-          # Unique branch per run avoids collisions when the daily sync
-          # branch already exists from a prior failed run.
-          BRANCH="auto/sync-api-types-${{ github.run_id }}"
-          git checkout -b "$BRANCH"
+          # One branch, overwritten: each run regenerates everything from the
+          # default branch, so an earlier run's branch holds nothing to keep.
+          BRANCH="auto/sync-api-types"
+          git checkout -B "$BRANCH"
           git add "${{ inputs.generated-types-path }}" tests/guard-contract.json tests/guard-contract.lock.json
           git commit -m "chore: sync generated types and cross-SDK contract from upstream"
-          git push -u origin "$BRANCH"
+          git push --force -u origin "$BRANCH"
+
+          # The push above already updated a PR left open by an earlier run.
+          if [ -n "$(gh pr list --head "$BRANCH" --state open --json number --jq '.[].number')" ]; then
+            echo "Updated the open sync PR."
+            exit 0
+          fi
 
           gh pr create \
             --title "chore: sync generated API types" \
@@ -203,3 +210,26 @@ jobs:
           Triggered by: ${{ github.event_name }} at ${{ github.run_id }}
           EOF
           )"
+
+      # A red scheduled run is seen by nobody: this one was red every week from
+      # 2026-11-09 to 2026-12-18 while both SDKs' types went stale. One issue,
+      # commented on again while it stays open.
+      - name: File an issue when the sync fails
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          COMPARE_URL: ${{ github.server_url }}/${{ github.repository }}/compare/auto/sync-api-types?expand=1
+        run: |
+          TITLE="Weekly API type sync is failing"
+          BODY="The sync from the published API spec failed: $RUN_URL
+
+          If it failed at \"Create PR\", the types are ready on a branch. Open the PR by hand: $COMPARE_URL
+
+          GitHub Actions can open it itself once \"Allow GitHub Actions to create and approve pull requests\" is on for the organization and this repository."
+          NUMBER="$(gh issue list --state open --search "in:title \"$TITLE\"" --json number --jq '.[0].number')"
+          if [ -n "$NUMBER" ]; then
+            gh issue comment "$NUMBER" --body "Failed again: $RUN_URL"
+          else
+            gh issue create --title "$TITLE" --body "$BODY"
+          fi

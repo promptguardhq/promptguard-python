@@ -27,6 +27,7 @@ jobs:
   sync-types:
     permissions:
       contents: write
+      issues: write  # a failed sync files an issue
       pull-requests: write
     uses: ./.github/workflows/_sync-from-api.yml
     with:
