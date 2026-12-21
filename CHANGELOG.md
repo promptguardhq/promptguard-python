@@ -13,6 +13,10 @@ survives three releases is a changelog nobody is maintaining.
 
 ## [Unreleased]
 
+## [2.8.1] - 2026-12-20
+
+**A refused request is no longer sent unscanned.**
+
 ### Changed
 
 - A request the Guard API refuses as malformed or too large (`400`, `413` or
