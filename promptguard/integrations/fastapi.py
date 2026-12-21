@@ -103,10 +103,6 @@ DEFAULT_MAX_BODY_BYTES = 10 * 1024 * 1024
 #: worker thread rather than on the event loop.
 OFF_LOOP_BODY_BYTES = 64 * 1024
 
-# Guard API statuses that mean the request itself is the problem (too large,
-# malformed). Failing open on these would let a caller pad a prompt past the
-# Guard's limits to get it through, so they are refused in every mode.
-_REQUEST_FAULT_STATUSES = frozenset({400, 413, 422})
 # Statuses that mean this deployment is misconfigured (a bad key). They follow
 # fail_open like an outage, but are logged at ERROR once: verify() is the tool
 # that catches them before production does.
@@ -688,7 +684,7 @@ class PromptGuardMiddleware:
 
     async def _on_guard_error(self, exc: Exception, path: str, send: Send) -> bool:
         status = exc.status_code if isinstance(exc, GuardApiError) else None
-        if status in _REQUEST_FAULT_STATUSES:
+        if isinstance(exc, GuardApiError) and exc.request_refused:
             size_fault = status == 413 or any(m in str(exc) for m in _SIZE_FAULT_MARKERS)
             logger.warning(
                 "PromptGuard: the Guard API rejected %s (%s); refusing it: %s",

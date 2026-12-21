@@ -26,7 +26,13 @@ from typing import Any
 
 from promptguard._resolve import resolve_credentials, validate_mode
 from promptguard._session import validate_session_id, with_session_id
-from promptguard.guard import GuardClient, GuardDecision, PromptGuardBlockedError, event_ref
+from promptguard.guard import (
+    GuardClient,
+    GuardDecision,
+    PromptGuardBlockedError,
+    event_ref,
+    fail_open_applies,
+)
 
 logger = logging.getLogger("promptguard")
 
@@ -274,8 +280,8 @@ class PromptGuardCallbackHandler:
                 model=model,
                 context=context,
             )
-        except Exception:
-            if not self._fail_open:
+        except Exception as exc:
+            if not fail_open_applies(exc, self._fail_open):
                 raise
             logger.warning("Guard API unavailable (fail_open=True)")
             return None
@@ -439,8 +445,8 @@ class PromptGuardQueryGuard:
                 model=model,
                 context=context,
             )
-        except Exception:
-            if not self._fail_open:
+        except Exception as exc:
+            if not fail_open_applies(exc, self._fail_open):
                 raise
             logger.warning("Guard API unavailable (fail_open=True)")
             return None

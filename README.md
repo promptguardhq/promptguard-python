@@ -23,7 +23,7 @@ Get a free API key at [app.promptguard.co](https://app.promptguard.co).
 
 > **The SDK reads `PROMPTGUARD_API_KEY` from the environment; it does not auto-load `.env`.** Use [python-dotenv](https://pypi.org/project/python-dotenv/) (call `load_dotenv()` before constructing the client) if you keep secrets in a `.env` file.
 
-> **PromptGuard fails open by default**, if the Guard API is unavailable, calls proceed *unscanned* so your app stays up. Set `fail_open=False` to block (fail closed) on a Guard outage instead.
+> **PromptGuard fails open by default**, if the Guard API is unavailable, calls proceed *unscanned* so your app stays up. Set `fail_open=False` to block (fail closed) on a Guard outage instead. A request the Guard API refuses as malformed or too large (`400`, `413`, `422`) is not an outage: it raises `GuardApiError` in every mode, so check `err.request_refused` if you want to handle it.
 
 ## Two Ways to Secure Your App
 

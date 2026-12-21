@@ -160,11 +160,18 @@ class PromptGuardBlockedError(Exception):
         )
 
 
+# Guard API statuses that mean the request itself is the problem (too large,
+# malformed), not an outage. Failing open on these would let a caller pad a
+# prompt past the Guard's limits to get it through unscanned.
+REQUEST_FAULT_STATUSES = frozenset({400, 413, 422})
+
+
 class GuardApiError(Exception):
     """Raised when the Guard API is unreachable or returns an error.
 
-    Only surfaced when ``fail_open=False``.  When ``fail_open=True``
-    (the default), callers catch this and return an allow decision.
+    With ``fail_open=True`` (the default), callers treat an outage as an allow
+    decision. An error where the Guard API refused the request itself
+    (``request_refused``) is raised in every mode.
 
     ``code`` is what to branch on. It and every field after it are ``None``
     when the API was unreachable or did not send them.
@@ -206,6 +213,19 @@ class GuardApiError(Exception):
         # The whole response body: JSON, or text when it was not JSON.
         self.body = body
         super().__init__(message)
+
+    @property
+    def request_refused(self) -> bool:
+        """The Guard API refused this request itself (400, 413 or 422).
+
+        That is not an outage: ``fail_open`` never lets such a request through.
+        """
+        return self.status_code in REQUEST_FAULT_STATUSES
+
+
+def fail_open_applies(exc: BaseException, fail_open: bool) -> bool:
+    """Whether a failed scan may let the request through unscanned."""
+    return fail_open and not (isinstance(exc, GuardApiError) and exc.request_refused)
 
 
 @dataclass(frozen=True)

@@ -33,7 +33,13 @@ from typing import Any, TypeVar
 
 from promptguard._resolve import resolve_credentials, validate_mode
 from promptguard._session import validate_session_id, with_session_id
-from promptguard.guard import GuardClient, GuardDecision, PromptGuardBlockedError, event_ref
+from promptguard.guard import (
+    GuardClient,
+    GuardDecision,
+    PromptGuardBlockedError,
+    event_ref,
+    fail_open_applies,
+)
 
 # A CrewAI tool class; its ``_run`` is looked up dynamically, hence type[Any].
 _ToolT = TypeVar("_ToolT", bound=type[Any])
@@ -142,8 +148,8 @@ class PromptGuardGuardrail:
                 direction=direction,
                 context=with_session_id(context, self._session_id),
             )
-        except Exception:
-            if not self._fail_open:
+        except Exception as exc:
+            if not fail_open_applies(exc, self._fail_open):
                 raise
             logger.warning("Guard API unavailable, allowing request (fail_open=True)")
             return None
@@ -243,8 +249,8 @@ def secure_tool(
                     direction="input",
                     context=context,
                 )
-            except Exception:
-                if not fail_open:
+            except Exception as exc:
+                if not fail_open_applies(exc, fail_open):
                     raise
                 logger.warning("Guard API unavailable, allowing tool run (fail_open=True)")
                 decision = None

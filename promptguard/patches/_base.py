@@ -21,7 +21,13 @@ import logging
 from collections.abc import Callable
 from typing import Any
 
-from promptguard.guard import GuardApiError, GuardDecision, PromptGuardBlockedError, event_ref
+from promptguard.guard import (
+    GuardApiError,
+    GuardDecision,
+    PromptGuardBlockedError,
+    event_ref,
+    fail_open_applies,
+)
 
 logger = logging.getLogger("promptguard")
 
@@ -230,8 +236,8 @@ def wrap_sync(
                     model=model,
                     context=context,
                 )
-            except GuardApiError:
-                if not is_fail_open():
+            except GuardApiError as exc:
+                if not fail_open_applies(exc, is_fail_open()):
                     raise
                 logger.warning("Guard API unavailable, allowing request (fail_open=True)")
                 decision = None
@@ -254,10 +260,10 @@ def wrap_sync(
                     _handle_response_decision(resp_decision, get_mode)
             except PromptGuardBlockedError:
                 raise
-            except GuardApiError:
+            except GuardApiError as exc:
                 # Mirror the input path: a guard outage during response scanning
                 # honors fail_open instead of unconditionally re-raising.
-                if not is_fail_open():
+                if not fail_open_applies(exc, is_fail_open()):
                     raise
                 logger.warning(
                     "Guard API unavailable during response scan, allowing (fail_open=True)"
@@ -300,8 +306,8 @@ def wrap_async(
                     model=model,
                     context=context,
                 )
-            except GuardApiError:
-                if not is_fail_open():
+            except GuardApiError as exc:
+                if not fail_open_applies(exc, is_fail_open()):
                     raise
                 logger.warning("Guard API unavailable, allowing request (fail_open=True)")
                 decision = None
@@ -324,10 +330,10 @@ def wrap_async(
                     _handle_response_decision(resp_decision, get_mode)
             except PromptGuardBlockedError:
                 raise
-            except GuardApiError:
+            except GuardApiError as exc:
                 # Mirror the input path: a guard outage during response scanning
                 # honors fail_open instead of unconditionally re-raising.
-                if not is_fail_open():
+                if not fail_open_applies(exc, is_fail_open()):
                     raise
                 logger.warning(
                     "Guard API unavailable during response scan, allowing (fail_open=True)"

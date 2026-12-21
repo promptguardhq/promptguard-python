@@ -13,6 +13,16 @@ survives three releases is a changelog nobody is maintaining.
 
 ## [Unreleased]
 
+### Changed
+
+- A request the Guard API refuses as malformed or too large (`400`, `413` or
+  `422`, such as a message over its length limit) now raises `GuardApiError`
+  instead of being sent to the model unscanned, whatever `fail_open` says.
+  `fail_open` still covers an unavailable Guard API (no connection, a timeout,
+  a `5xx`, a `429`). The patched clients and the LangChain, LlamaIndex and
+  CrewAI integrations now match the FastAPI middleware, which already worked
+  this way. `GuardApiError.request_refused` tells the two apart.
+
 ## [2.8.0] - 2026-12-02
 
 **An agent can operate an account with the SDK.** Management methods, a

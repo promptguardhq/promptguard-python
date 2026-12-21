@@ -37,7 +37,13 @@ from promptguard._session import (
     validate_session_id,
     with_session_id,
 )
-from promptguard.guard import GuardClient, GuardDecision, PromptGuardBlockedError, event_ref
+from promptguard.guard import (
+    GuardClient,
+    GuardDecision,
+    PromptGuardBlockedError,
+    event_ref,
+    fail_open_applies,
+)
 
 # Subclass the real base class whenever LangChain is installed. Before every
 # event langchain-core reads ``ignore_llm`` / ``ignore_chat_model`` /
@@ -351,8 +357,8 @@ class PromptGuardCallbackHandler(_BaseCallbackHandler):
                 model=model,
                 context=context,
             )
-        except Exception:
-            if not self._fail_open:
+        except Exception as exc:
+            if not fail_open_applies(exc, self._fail_open):
                 raise
             logger.warning("Guard API unavailable, allowing %s (fail_open=True)", direction)
             return None
@@ -652,8 +658,8 @@ class PromptGuardRunnable:
             context = {"framework": "langchain", "session_id": session_id}
         try:
             return self._guard.scan(messages=messages, direction=self._direction, context=context)
-        except Exception:
-            if not self._fail_open:
+        except Exception as exc:
+            if not fail_open_applies(exc, self._fail_open):
                 raise
             logger.warning("Guard API unavailable, allowing %s (fail_open=True)", self._direction)
             return None
