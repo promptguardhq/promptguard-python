@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """
-Validate that the Python SDK's types and field names match the
-OpenAPI developer spec.
+Validate that the OpenAPI developer spec still has the field names the Python
+SDK relies on. It does not read the SDK's generated types: whether those are
+current is `scripts/check_api_types.sh`.
 
 Usage:
     python tests/validate_openapi.py openapi-developer.json
 
-Exit code 0 = SDK is in sync; non-zero = drift detected.
+Exit code 0 = every field is there; non-zero = one is gone.
 """
 
 import json
@@ -132,5 +133,5 @@ if __name__ == "__main__":
             sys.stderr.write(f"  - {err}\n")
         sys.exit(1)
     else:
-        sys.stderr.write("SDK types match OpenAPI spec.\n")
+        sys.stderr.write("The published spec still has the fields the SDK relies on.\n")
         sys.exit(0)

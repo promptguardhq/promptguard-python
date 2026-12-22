@@ -13,6 +13,13 @@ survives three releases is a changelog nobody is maintaining.
 
 ## [Unreleased]
 
+### Changed
+
+- **`promptguard.generated.api_types` matches the current API again.** It adds
+  the types of the project configuration, approval and event endpoints. It drops
+  `HTTPValidationError` and `ValidationError`, which the API no longer
+  publishes: use `ValidationErrorEnvelope` and `ValidationErrorDetail`.
+
 ## [2.8.1] - 2026-12-20
 
 **A refused request is no longer sent unscanned.**
