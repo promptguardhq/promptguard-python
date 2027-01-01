@@ -647,6 +647,8 @@ Device/scan-only credentials cannot reach these endpoints.
 ## Managing API Keys
 
 ```python
+from datetime import datetime, timedelta, timezone
+
 from promptguard import PromptGuard
 
 pg = PromptGuard(api_key="pg_live_xxx")  # a key with keys:write
@@ -654,7 +656,7 @@ pg = PromptGuard(api_key="pg_live_xxx")  # a key with keys:write
 made = pg.api_keys.create(
     "batch",
     permissions=["scan:write"],
-    expires_at="2026-12-31T00:00:00Z",
+    expires_at=datetime.now(timezone.utc) + timedelta(days=90),
 )
 print(made["prefix"], "in", made["project_name"])  # made["key"] is returned this once
 
