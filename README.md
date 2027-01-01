@@ -37,7 +37,8 @@ import promptguard
 promptguard.init(api_key="pg_live_xxx")
 
 # That's it. LLM calls through the patched surfaces below are now secured.
-# Works with ANY framework built on openai, anthropic, google-generativeai, cohere, or boto3.
+# Works with ANY framework built on openai, anthropic, google-genai, google-generativeai,
+# cohere, or boto3.
 
 from openai import OpenAI
 
@@ -54,7 +55,8 @@ response = client.chat.completions.create(
 |-----|-------------------|
 | `openai` | LangChain, CrewAI, AutoGen, Semantic Kernel, direct usage |
 | `anthropic` | LangChain (ChatAnthropic), direct usage |
-| `google-generativeai` | LangChain, LlamaIndex, direct usage |
+| `google-genai` | direct usage |
+| `google-generativeai` (deprecated by Google) | LangChain, LlamaIndex, direct usage |
 | `cohere` | Haystack, LangChain, direct usage |
 | `boto3` (Bedrock) | AWS-native apps (Claude, Titan, Llama on Bedrock) |
 
